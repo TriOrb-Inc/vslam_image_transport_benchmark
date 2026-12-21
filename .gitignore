@@ -1,0 +1,9 @@
+assets/
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+.artifacts/
+/result/
+*.py[cod]
+*.log

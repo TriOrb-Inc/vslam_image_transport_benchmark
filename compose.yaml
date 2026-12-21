@@ -1,0 +1,35 @@
+services:
+  benchmark:
+    build: .
+    # Linux: share DDS discovery and Fast DDS shared-memory namespace with ROS peers.
+    network_mode: host
+    ipc: host
+    init: true
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      ROS_LOCALHOST_ONLY: ${ROS_LOCALHOST_ONLY:-1}
+      RMW_IMPLEMENTATION: ${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}
+      ASSETS_DIR: /app/assets
+      WEB_UI_DIR: /app/web-ui
+      BENCHMARK_HEALTH_PORT: ${HTTP_PORT:-8000}
+    volumes:
+      - ./assets:/app/assets:ro
+      - ./result/triorb_adapter/captures:/app/result/triorb_adapter/captures:ro
+      - ./result/triorb_adapter/keyframes:/app/result/triorb_adapter/keyframes:ro
+      - ./result/runs:/app/result/runs
+    command:
+      - python3
+      - -m
+      - uvicorn
+      - benchmark.app:app
+      - --host
+      - ${HTTP_HOST:-127.0.0.1}
+      - --port
+      - ${HTTP_PORT:-8000}
+    stop_grace_period: 15s
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('BENCHMARK_HEALTH_PORT', '8000') + '/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3

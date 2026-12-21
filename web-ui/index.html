@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <meta name="description" content="ROS 2 rosbag の画像を配信し、TUM形式の軌跡でSLAMの推定精度を比較するベンチマークコンソール。">
+    <title>Image transport benchmark</title>
+    <link rel="stylesheet" href="/styles.css?v=14">
+    <link rel="stylesheet" href="/evaluation.css?v=3">
+    <script type="module" src="/app.js?v=11"></script>
+    <script type="module" src="/evaluation.js?v=4"></script>
+  </head>
+  <body>
+    <svg width="0" height="0" aria-hidden="true" class="file-icons">
+      <symbol id="host-icon" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM3 10h18"/></symbol>
+      <symbol id="client-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
+    </svg>
+    <div class="app-shell">
+      <header class="app-header">
+        <div class="brand">
+          <div class="brand-symbol" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+          <div>
+            <p class="eyebrow">ROS 2</p>
+            <h1>vslam_image_transport_benchmark</h1>
+          </div>
+        </div>
+        <nav class="view-nav" aria-label="画面切替">
+          <a href="#playback" id="nav-playback" aria-current="page">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-3v10l-6-3z"/></svg>画像配信
+          </a>
+          <a href="#evaluation" id="nav-evaluation">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M6 15l4-5 4 3 7-9"/></svg>SLAM評価
+          </a>
+        </nav>
+        <div class="connection" id="connection" role="status">
+          <span class="status-light" aria-hidden="true"></span>
+          <span>ホスト <span class="mono" id="connection-text">確認中…</span></span>
+        </div>
+      </header>
+
+      <main id="playback-view">
+      <div class="notice error-notice" id="connection-error" role="alert" hidden></div>
+      <div class="notice warning-notice" id="ros-warning" role="status" hidden></div>
+      <div class="notice error-notice" id="action-error" role="alert" hidden></div>
+
+      <div class="mode-tabs" role="tablist" aria-label="実験モード">
+        <button id="tab-raw" class="mode-tab" role="tab" aria-selected="true" aria-controls="mode-panel" tabindex="0" data-mode="raw" type="button">raw配信</button>
+        <button id="tab-delay" class="mode-tab" role="tab" aria-selected="false" aria-controls="mode-panel" tabindex="-1" data-mode="delay" type="button">遅延配信</button>
+        <button id="tab-h264" class="mode-tab" role="tab" aria-selected="false" aria-controls="mode-panel" tabindex="-1" data-mode="h264" type="button">H.264配信</button>
+      </div>
+
+      <div class="workspace" id="mode-panel" role="tabpanel" aria-labelledby="tab-raw">
+        <aside class="control-column" aria-label="配信設定">
+          <section class="panel source-panel" aria-labelledby="source-heading">
+            <div class="panel-heading"><h3 id="source-heading">Source</h3><button class="icon-button" type="button" id="refresh-bags" title="assets を再読み込み" aria-label="assets を再読み込み"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20 8a8.5 8.5 0 1 0 .5 7M20 3v5h-5"/></svg></button></div>
+            <label class="source-path mono" for="bag-select" id="bag-path">assets/</label>
+            <div class="select-wrap"><select id="bag-select" disabled><option value="">読み込み中…</option></select></div>
+            <div class="bag-metrics">
+              <div><span>記録時間</span><strong id="bag-duration">—</strong></div>
+              <div><span>画像数</span><strong id="bag-frames">—</strong></div>
+              <div><span>ファイルサイズ</span><strong id="bag-size">—</strong></div>
+            </div>
+            <p class="help-text" id="bag-message" role="status" hidden></p>
+            <div class="playback-actions"><button class="primary-button" id="play" type="button" disabled><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M6 3.7a.8.8 0 0 1 1.2-.7l10 6.3a.8.8 0 0 1 0 1.4l-10 6.3a.8.8 0 0 1-1.2-.7z"/></svg><span>配信開始</span></button><button class="secondary-button" id="stop" type="button" disabled><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2"/></svg>停止</button></div>
+            <p class="help-text" id="action-hint" hidden></p>
+          </section>
+
+          <details class="panel mapping-panel" id="mapping-panel">
+            <summary id="mapping-heading">トピック変換</summary>
+            <div class="mapping-content">
+              <div class="mapping-options">
+                <p id="mapping-help">配信先が未指定（-）のときは、SOURCE と同じ名前で配信します。</p>
+                <button class="text-button" id="reset-mappings" type="button">初期値に戻す</button>
+              </div>
+              <div id="mappings" class="mapping-list"><p class="empty-text">rosbag を選択してください。</p></div>
+            </div>
+          </details>
+
+          <section class="panel playback-settings" aria-labelledby="playback-heading">
+            <div class="panel-heading"><h3 id="playback-heading">再生設定</h3></div>
+            <div class="rate-row">
+              <label class="field-label" for="playback-rate">再生速度</label>
+              <span id="rate-range">0.1〜4.0倍</span>
+              <div class="rate-input">
+                <input id="playback-rate" type="number" inputmode="decimal" min="0.1" max="4" step="0.1" value="1" aria-describedby="rate-range">
+                <span>×</span>
+              </div>
+            </div>
+            <label class="toggle-row"><span>/clock を配信</span><input type="checkbox" id="publish-clock" role="switch" aria-describedby="clock-help"><span class="switch-track" aria-hidden="true"></span></label>
+            <p class="clock-note help-text" id="clock-help">画像のタイムスタンプは記録時の値を保持します。<code>/clock</code> は記録時刻を配信するオプションです。受信側で <code>use_sim_time</code> が有効な場合に利用されます。</p>
+
+            <div class="timing-settings experiment-settings">
+              <label class="toggle-row"><span>SLAMの遅延・鮮度を計測</span><input type="checkbox" id="timing-enabled" role="switch" aria-controls="timing-fields" aria-describedby="timing-help"><span class="switch-track" aria-hidden="true"></span></label>
+              <p class="help-text" id="timing-help">画像入力から姿勢受信までの遅延（E2E）と、受信済みの最新の姿勢がどれだけ古いか（AoI）を測ります。</p>
+              <div id="timing-fields" hidden>
+                <label class="setting-field" for="timing-topic">姿勢トピック<input id="timing-topic" type="text" value="/public_pose" required spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="stamp-help"></label>
+                <label class="setting-field" for="timing-message-type">姿勢のメッセージ型
+                  <select id="timing-message-type"><option value="pose">geometry_msgs/msg/PoseStamped</option><option value="odometry">nav_msgs/msg/Odometry</option></select>
+                </label>
+                <label class="setting-field" for="timing-reference-source">基準カメラ（配信元）
+                  <select id="timing-reference-source"><option value="">選択中の先頭カメラ</option></select>
+                </label>
+                <p class="help-text" id="stamp-help">基準画像と同じ撮影時刻を header.stamp に持つ姿勢を購読します。予測時刻を返すSLAMでは観測時刻に補正したトピックを指定してください。</p>
+                <div class="setting-grid">
+                  <label class="setting-field" for="timing-period-ms">AoIの集計周期<span class="input-with-unit"><input id="timing-period-ms" type="number" min="1" max="1000" step="1" value="50" required><span>ms</span></span></label>
+                  <label class="setting-field" for="timing-threshold-ms">AoIのしきい値<span class="input-with-unit"><input id="timing-threshold-ms" type="number" min="1" max="60000" step="1" value="200" required><span>ms</span></span></label>
+                </div>
+                <label class="setting-field" for="timing-tail-ms">配信終了後に姿勢を待つ時間<span class="input-with-unit"><input id="timing-tail-ms" type="number" min="0" max="30000" step="1" value="2000" required><span>ms</span></span></label>
+              </div>
+            </div>
+
+            <section class="mode-settings experiment-settings" id="mode-settings" aria-label="モード別の実験条件" hidden>
+              <div id="mode-panel-delay" hidden>
+                <h4>遅延配信の条件</h4>
+                <p class="help-text">画像の撮影時刻を保ち、送出するタイミングだけを遅らせます。0 msで中継処理の影響を比較できます。</p>
+                <div class="setting-grid">
+                  <label class="setting-field" for="delay-ms">基本遅延 <span class="input-with-unit"><input id="delay-ms" type="number" min="0" max="5000" step="1" value="100" required><span>ms</span></span></label>
+                  <label class="setting-field" for="jitter-ms">遅延の揺らぎ ± <span class="input-with-unit"><input id="jitter-ms" type="number" min="0" max="1000" step="1" value="0" required><span>ms</span></span></label>
+                </div>
+                <label class="setting-field" for="jitter-mode">揺らぎの与え方
+                  <select id="jitter-mode" aria-describedby="jitter-help">
+                    <option value="independent">独立 — カメラごとに抽選</option>
+                    <option value="common">共通 — 同じ撮影時刻に同じ揺らぎ</option>
+                  </select>
+                </label>
+                <p class="help-text" id="jitter-help">指定幅の一様乱数を加え、カメラ内の画像順序を保ちます。共通にすると、撮影時刻（header.stamp）が一致する画像に同じ値を加えます。実際の到着時刻には差が生じます。</p>
+                <div class="per-topic-heading">カメラごとの追加遅延 <span>基本遅延に加算</span></div>
+                <div id="per-topic-delays" class="per-topic-delays"></div>
+                <details class="advanced-settings"><summary>再現性とバッファ</summary>
+                  <label class="setting-field" for="delay-seed">乱数seed<input id="delay-seed" type="number" min="0" max="2147483647" step="1" value="1" required></label>
+                  <div class="setting-grid">
+                    <label class="setting-field" for="delay-queue-size">キュー上限 / カメラ<span class="input-with-unit"><input id="delay-queue-size" type="number" min="1" max="10000" step="1" value="200" required><span>枚</span></span></label>
+                    <label class="setting-field" for="delay-buffer-mb">画像バッファ上限<span class="input-with-unit"><input id="delay-buffer-mb" type="number" min="16" max="4096" step="1" value="256" required><span>MiB</span></span></label>
+                  </div>
+                  <p class="help-text">上限を超えた画像の破棄数を記録します。自然終了時は、キューの送出を終えてから完了します。</p>
+                </details>
+              </div>
+              <div id="mode-panel-h264" hidden>
+                <h4>H.264配信の条件</h4>
+                <p class="help-text">カメラごとに圧縮して配信し、デコードした画像をSLAMへ渡します。元の撮影時刻を保持します。</p>
+                <label class="setting-field" for="quality-mode">品質の指定方法<select id="quality-mode"><option value="crf">CRF — 品質を指定</option><option value="qp">QP — 量子化値を固定</option><option value="bitrate">ビットレート — 圧縮の目標値を指定</option></select></label>
+                <div class="quality-fields">
+                  <label class="setting-field" id="crf-field" for="h264-crf">CRF<input id="h264-crf" type="number" min="0" max="51" step="0.1" value="23" required><span class="help-text">小さい値ほど高品質。0〜51、小数も指定できます。</span></label>
+                  <label class="setting-field" id="qp-field" for="h264-qp" hidden>QP<input id="h264-qp" type="number" min="0" max="51" step="1" value="23" required><span class="help-text">小さい値ほど高品質。0〜51。</span></label>
+                  <label class="setting-field" id="bitrate-field" for="h264-bitrate" hidden>目標ビットレート / カメラ<span class="input-with-unit"><input id="h264-bitrate" type="number" min="64" max="100000" step="1" value="8000" required><span>kbps</span></span><span class="help-text">実際の帯域は映像内容により変動します。</span></label>
+                </div>
+                <label class="setting-field" for="h264-gop">Iフレーム間隔（GOP）<span class="input-with-unit"><input id="h264-gop" type="number" min="1" max="300" step="1" value="20" required><span>フレーム</span></span></label>
+                <div class="gop-diagram" id="gop-diagram" aria-hidden="true"></div>
+                <p class="help-text" id="gop-help">Iフレーム1枚 + Pフレーム19枚。Bフレームは使用しません。</p>
+                <div class="gop-presets" aria-label="Iフレーム間隔の候補"><button type="button" data-gop="1">全I（1）</button><button type="button" data-gop="10">10</button><button type="button" data-gop="20">20</button><button type="button" data-gop="60">60</button></div>
+                <p class="help-text">シーン切替によるIフレームの自動挿入を無効にし、I/P構成を比較します。</p>
+                <label class="setting-field" for="h264-preset">エンコード速度<select id="h264-preset"><option value="ultrafast">ultrafast</option><option value="superfast">superfast</option><option value="veryfast" selected>veryfast</option><option value="faster">faster</option><option value="fast">fast</option><option value="medium">medium</option><option value="slow">slow</option><option value="slower">slower</option><option value="veryslow">veryslow</option></select><span class="help-text">遅い設定ほど処理負荷が増えます。低遅延設定・先読みなしで動作します。</span></label>
+                <label class="setting-field" for="h264-bandwidth">送信帯域の上限（全カメラ合計）
+                  <span class="input-with-unit"><input id="h264-bandwidth" type="number" min="0" max="1000000" step="1" value="0" aria-describedby="bandwidth-help" required><span>kbps</span></span>
+                </label>
+                <p class="help-text" id="bandwidth-help">0で制限なし。圧縮後のデータ量に応じて送信を遅らせ、全カメラが1本の回線を使う状況を再現します。</p>
+                <label class="setting-field" id="h264-buffer-field" for="h264-buffer-mb" hidden>送信バッファ上限（全カメラ合計）
+                  <span class="input-with-unit"><input id="h264-buffer-mb" type="number" min="16" max="4096" step="1" value="256" required><span>MiB</span></span>
+                  <span class="help-text">バッファ上限または30秒分の送信待ちを超える新着パケットを破棄します。</span>
+                </label>
+                <label class="setting-field" for="h264-decoder">デコードする場所<select id="h264-decoder"><option value="local">配信ホスト — この画面で画像を確認</option><option value="external">別ホスト — SLAM側で受信</option></select></label>
+                <p class="help-text" id="external-decoder-note" hidden>受信コマンドを先に起動してください。受信ノードと接続できてから配信を開始します。この画面では圧縮配信の統計を確認し、raw画像のプレビューは表示しません。</p>
+                <button class="secondary-button receiver-button" id="prepare-receiver" type="button" hidden>受信コマンドを表示</button>
+                <details id="receiver-instructions" class="receiver-instructions" hidden><summary>別ホストでの受信方法</summary><pre id="receiver-command"></pre></details>
+              </div>
+            </section>
+          </section>
+        </aside>
+
+        <section class="monitor-column" aria-labelledby="monitor-heading">
+          <div class="monitor-metrics panel">
+            <div><span>camera topic数</span><strong id="stream-count">0</strong></div>
+            <div><span>配信済み画像</span><strong id="received-count">0<span>枚</span></strong></div>
+            <div><span>再生速度</span><strong id="current-rate">1.0<span>×</span></strong></div>
+          </div>
+          <div class="panel preview-panel">
+            <div class="panel-heading monitor-heading"><h3 id="monitor-heading">Preview</h3><span id="playback-state" class="state-badge" role="status">status:待機中</span></div>
+            <div class="preview-grid" id="previews"><div class="preview-empty"><div class="empty-camera" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="7" y="11" width="34" height="27" rx="5"/><circle cx="24" cy="24.5" r="7.5"/><path d="M16 11l3-5h10l3 5"/></svg></div><h4>配信する画像を選択</h4><p>rosbag を選び、配信を開始すると<br>ここに画像が表示されます。</p></div></div>
+          </div>
+          <details class="panel log-panel" id="log-panel"><summary><span>再生ログ</span><span id="log-count" class="small-tag">0 LINES</span></summary><pre id="logs" tabindex="0" aria-label="rosbag2 再生ログ">ログはまだありません。</pre></details>
+        </section>
+      </div>
+      </main>
+      <main id="evaluation-view" hidden>
+        <div class="page-heading">
+          <div><h2>SLAM評価</h2><p>基準軌跡と推定軌跡を比較し、保存した実験結果を確認できます。</p></div>
+          <span class="environment-tag">TUM / XY + YAW</span>
+        </div>
+        <div class="evaluation-layout">
+          <aside class="evaluation-inputs" aria-label="評価設定">
+            <section class="panel" aria-labelledby="files-heading">
+              <div class="panel-heading"><h3 id="files-heading">評価ファイル</h3><button id="clear-files" type="button" class="text-button" disabled>すべて解除</button></div>
+              <div class="trajectory-picker" id="gt-picker" role="group" aria-labelledby="gt-title">
+                <div class="picker-title"><span id="gt-title">基準軌跡（GT）</span><small>TUM</small></div>
+                <div class="picker-actions">
+                  <button class="picker-target" type="button" id="gt-host" aria-label="基準軌跡（GT）をホストから選択">
+                    <svg aria-hidden="true"><use href="#host-icon"/></svg>ホスト
+                  </button>
+                  <label class="picker-target">
+                    <input type="file" id="gt-file" accept=".txt,.tum,.traj,.dat,.csv,text/plain" aria-label="基準軌跡（GT）をクライアントから選択">
+                    <svg aria-hidden="true"><use href="#client-icon"/></svg>クライアント
+                  </label>
+                </div>
+                <div class="file-list" id="gt-list"></div>
+                <p class="preview-error" id="gt-file-error" role="alert" hidden></p>
+              </div>
+              <div class="trajectory-picker" id="estimate-picker" role="group" aria-labelledby="estimate-title">
+                <div class="picker-title"><span id="estimate-title">推定軌跡（SLAM）</span><small>TUM・複数選択可</small></div>
+                <div class="picker-actions">
+                  <button class="picker-target" type="button" id="estimate-host" aria-label="推定軌跡（SLAM）をホストから選択">
+                    <svg aria-hidden="true"><use href="#host-icon"/></svg>ホスト
+                  </button>
+                  <label class="picker-target">
+                    <input type="file" id="estimate-files" accept=".txt,.tum,.traj,.dat,.csv,text/plain" aria-label="推定軌跡（SLAM）をクライアントから選択" multiple>
+                    <svg aria-hidden="true"><use href="#client-icon"/></svg>クライアント
+                  </label>
+                </div>
+                <div class="file-list" id="estimate-list"></div>
+                <p class="preview-error" id="estimate-file-error" role="alert" hidden></p>
+              </div>
+              <div class="trajectory-picker" id="keyframe-picker" role="group" aria-labelledby="keyframe-title">
+                <div class="picker-title"><span id="keyframe-title">地図のキーフレーム</span><small>TUM</small></div>
+                <div class="picker-actions">
+                  <button class="picker-target" type="button" id="keyframe-host" aria-label="地図のキーフレームをホストから選択">
+                    <svg aria-hidden="true"><use href="#host-icon"/></svg>ホスト
+                  </button>
+                  <label class="picker-target">
+                    <input type="file" id="keyframe-file" accept=".txt,.tum,.traj,.dat,.csv,text/plain" aria-label="地図のキーフレームをクライアントから選択">
+                    <svg aria-hidden="true"><use href="#client-icon"/></svg>クライアント
+                  </label>
+                </div>
+                <div class="file-list" id="keyframe-list"></div>
+                <p class="preview-error" id="keyframe-file-error" role="alert" hidden></p>
+              </div>
+              <div class="trajectory-picker" id="run-picker" role="group" aria-labelledby="run-title">
+                <div class="picker-title"><span id="run-title">実験結果</span><small>JSON</small></div>
+                <div class="picker-actions">
+                  <button class="picker-target" type="button" id="run-host" aria-label="実験結果をホストから選択">
+                    <svg aria-hidden="true"><use href="#host-icon"/></svg>ホスト
+                  </button>
+                  <label class="picker-target">
+                    <input type="file" id="run-file" accept=".json,application/json" aria-label="実験結果をクライアントから選択">
+                    <svg aria-hidden="true"><use href="#client-icon"/></svg>クライアント
+                  </label>
+                </div>
+                <div class="file-list" id="run-list"></div>
+                <p class="preview-error" id="run-file-error" role="alert" hidden></p>
+              </div>
+              <p id="run-save-error" class="preview-error" role="alert" hidden></p>
+              <details class="advanced-settings"><summary>TUM形式の並び順</summary>
+                <p class="help-text">1行に1姿勢、空白区切りの8列です。時刻は秒、位置はm、姿勢はクォータニオンで指定します。</p>
+                <code>timestamp tx ty tz qx qy qz qw</code>
+              </details>
+            </section>
+            <section class="panel" aria-labelledby="evaluation-settings">
+              <div class="panel-heading"><h3 id="evaluation-settings">評価条件</h3></div>
+              <label class="field-label" for="alignment">座標合わせ</label>
+              <div class="select-wrap"><select id="alignment">
+                <option value="none" selected>補正なし（共通座標系）</option>
+                <option value="first">先頭の位置・方位を合わせる</option>
+                <option value="se2">全対応点で最適化（SE(2)）</option>
+              </select></div>
+              <label class="field-label" for="rpe-mode">RPEの基準</label>
+              <div class="select-wrap"><select id="rpe-mode">
+                <option value="time">時間（±50 ms）</option>
+                <option value="frames">フレーム数</option>
+                <option value="meters">移動距離</option>
+                <option value="degrees">回転角度</option>
+              </select></div>
+              <div class="setting-grid">
+                <label class="setting-field">最大欠測間隔<span class="input-with-unit"><input id="max-gap" type="number" min="1" step="1" value="100" required><span>ms</span></span></label>
+                <label class="setting-field">RPEの時間差<span class="input-with-unit"><input id="rpe-delta" type="number" min="51" step="1" value="500" required><span>ms</span></span></label>
+                <label class="setting-field" hidden>RPEの間隔<span class="input-with-unit"><input id="rpe-interval" type="number" value="1" required><span id="rpe-unit"></span></span></label>
+              </div>
+              <p class="help-text">GTを推定時刻に補間します。指定間隔を超える欠測をまたぐ補間と相対誤差の計算は行いません。</p>
+            </section>
+          </aside>
+          <section class="evaluation-output" aria-label="比較結果">
+            <div class="notice" id="evaluation-progress" role="status" hidden></div>
+            <div class="notice error-notice" id="evaluation-errors" role="alert" hidden></div>
+            <div class="notice warning-notice" id="evaluation-warnings" role="status" hidden></div>
+            <section class="panel plot-panel" aria-labelledby="plot-heading">
+              <div class="panel-heading">
+                <h3 id="plot-heading">XY軌跡</h3>
+                <label class="keyframe-toggle">
+                  <input type="checkbox" id="show-keyframes" aria-controls="xy-plot" disabled>
+                  キーフレームを表示<span id="keyframe-count"></span>
+                </label>
+                <span class="small-tag" id="plot-status" role="status">ファイル未選択</span>
+              </div>
+              <div class="plot-empty" id="plot-empty">
+                <svg viewBox="0 0 86 60" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M12 43C45 43 16 12 49 12S81 45 57 45" stroke-dasharray="4 4"/>
+                  <circle cx="9" cy="43" r="4"/><circle cx="52" cy="45" r="4"/>
+                </svg>
+                <h4 id="plot-prompt">基準軌跡（GT）またはキーフレームを選択してください</h4>
+                <p>基準軌跡と推定軌跡を選ぶと、位置と方位の誤差を比較できます。</p>
+              </div>
+              <div id="plots" hidden>
+                <div class="plot-legend" id="plot-legend"></div>
+                <div class="plot-grid">
+                  <canvas id="xy-plot" role="img" aria-label="基準軌跡（GT）、推定軌跡（SLAM）とキーフレームのXY平面図（m）"></canvas>
+                  <div class="error-chart" id="error-chart" hidden>
+                    <label for="error-kind" class="field-label">時系列誤差</label>
+                    <div class="select-wrap"><select id="error-kind">
+                      <option value="error">位置（m）</option><option value="yawError">方位（°）</option>
+                      <option value="rpe">相対移動（m）</option><option value="rpeYaw">相対回転（°）</option>
+                    </select></div>
+                    <canvas id="error-plot" role="img" aria-label="GTの開始時刻からの経過秒と推定誤差"></canvas>
+                  </div>
+                </div>
+                <p id="keyframe-info" class="help-text" hidden></p>
+                <label class="time-cursor" id="time-cursor" for="plot-time">経過時間<input type="range" id="plot-time" min="0" value="0"><output id="plot-seconds" for="plot-time"></output></label>
+                <div id="point-values" class="plot-legend"></div>
+              </div>
+            </section>
+            <section class="panel" id="scores" aria-labelledby="scores-heading" hidden>
+              <div class="panel-heading">
+                <h3 id="scores-heading">精度の比較</h3>
+                <div class="report-actions">
+                  <button class="text-button" id="export-scores" type="button">集計JSON</button>
+                  <button class="text-button" id="export-points" type="button">時系列CSV</button>
+                </div>
+              </div>
+              <div class="score-scroll" tabindex="0">
+                <table class="score-table" aria-labelledby="scores-heading">
+                  <thead><tr><th scope="col">推定軌跡（SLAM）</th><th scope="col">位置 ATE <br>(m)</th><th scope="col">方位 <br>(°)</th><th scope="col">移動 RPE <br>(m)</th><th scope="col">回転 RPE <br>(°)</th><th scope="col">対応数<br>／推定数</th><th scope="col">GT対応率 <br>(%)</th></tr></thead>
+                  <tbody id="score-body"></tbody>
+                </table>
+              </div>
+              <p class="help-text" id="score-note"></p>
+              <details class="advanced-settings"><summary>指標の読み方</summary>
+                <p class="help-text">位置 ATEは同時刻のXY距離、方位はヨー角の差です。RPEは2点間の開始姿勢から見た移動量と回転量の誤差です。時間基準では各終点から指定時間だけ前の最寄りの点を探します。他の基準では推定軌跡を指定の間隔で区切り、隣り合う区切り点を比較します。対応する組がない場合は「—」と表示します。</p>
+                <p class="help-text">GT対応率は、各推定点に最も近いGT点を重複を除いて数え、全GT点数で割った値です。記録頻度の影響を受けます。精度と併せて確認してください。</p>
+              </details>
+            </section>
+            <section class="panel run-results" id="run-results" aria-labelledby="run-heading" hidden>
+              <div class="panel-heading">
+                <h3 id="run-heading">実験結果</h3>
+              </div>
+              <p class="metrics-caption" id="run-description"></p>
+              <section id="timing-metrics" aria-labelledby="timing-heading" hidden>
+                <h4 id="timing-heading">SLAMの遅延・鮮度</h4>
+                <p id="timing-source" class="metrics-caption"></p>
+                <div class="metrics-scroll" tabindex="0">
+                  <table class="run-table" aria-labelledby="timing-heading">
+                    <thead><tr><th scope="col">指標（ms）</th><th scope="col">件数</th><th scope="col">平均</th><th scope="col">中央値</th><th scope="col">p95</th><th scope="col">最大</th></tr></thead>
+                    <tbody id="timing-values"></tbody>
+                  </table>
+                </div>
+                <div class="metric-values" id="timing-highlights"></div>
+                <div class="metric-values" id="timing-counts"></div>
+                <p class="preview-error" id="timing-warning" role="status" hidden></p>
+                <figure class="timing-chart" id="timing-chart" hidden>
+                  <figcaption>
+                    <span>配信開始からの推移（区間最大）</span>
+                    <span class="chart-key"><span>● E2E</span><span>━ AoI</span></span>
+                  </figcaption>
+                  <canvas id="timing-plot" role="img" tabindex="0" aria-label="配信開始からの経過時間とE2E・AoIの区間最大値。ポインタまたは左右キーで区間を選択"></canvas>
+                  <p id="timing-cursor" class="metrics-caption"></p>
+                </figure>
+                <p class="help-text">E2Eは基準画像の配信から同じ撮影時刻の姿勢を配信ホストで受け取るまでの時間です。AoIは最新の姿勢に対応する画像の配信からの経過時間です。最後の画像配信まで集計し、姿勢が届く前の期間は超過率から除きます。</p>
+              </section>
+              <section id="bandwidth-metrics" aria-labelledby="bandwidth-heading" hidden>
+                <h4 id="bandwidth-heading">送信帯域（全カメラ合計）</h4>
+                <div class="metric-values" id="bandwidth-packets"></div>
+                <div class="metric-values" id="bandwidth-buffer"></div>
+                <p class="preview-error" id="bandwidth-loss" hidden></p>
+                <p class="help-text" id="bandwidth-wait"></p>
+              </section>
+              <details class="result-details" id="frame-counts" hidden>
+                <summary id="frame-heading">処理段階別のフレーム数</summary>
+                <div class="metrics-scroll" tabindex="0">
+                  <table class="run-table" aria-labelledby="frame-heading">
+                    <thead><tr><th scope="col">処理段階</th><th scope="col">入力</th><th scope="col">送出</th><th scope="col">破棄</th><th scope="col">未着</th></tr></thead>
+                    <tbody id="frame-rows"></tbody>
+                  </table>
+                </div>
+                <p class="help-text">未着は前段の送出数と入力数の差です。配信中は処理待ちの画像も含みます。未計測は「—」で表示します。プレビューの受信数とSLAMでの受信数は別々に集計します。</p>
+              </details>
+              <details class="result-details" id="transport-details" hidden>
+                <summary>カメラ別の処理時間・送受信量</summary>
+                <div id="transport-metrics" class="transport-metrics"></div>
+              </details>
+              <div id="slam-counts">
+                <h4>SLAM内部の処理件数</h4>
+                <div class="metric-values" id="slam-count-values"></div>
+                <label class="counter-picker" id="counter-picker" hidden>
+                  <input type="file" id="counter-file" accept=".json,application/json" aria-label="SLAM診断JSONを選択" disabled>
+                  <span id="counter-prompt">診断JSONを取り込む</span>
+                </label>
+                <p id="counter-message" role="status" hidden></p>
+                <p id="counter-help" class="help-text" hidden>この試行の診断JSONを取り込むと、ホスト上の実験結果を更新します。外部デコーダの件数も同じファイルに含めます。</p>
+              </div>
+            </section>
+          </section>
+        </div>
+      </main>
+    </div>
+    <dialog id="host-picker" aria-labelledby="host-title" aria-describedby="host-directory">
+      <div class="panel-heading">
+        <h3 id="host-title"></h3>
+        <button class="icon-button" type="button" id="host-refresh" aria-label="一覧を再読み込み" title="一覧を再読み込み">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20 8a8.5 8.5 0 1 0 .5 7M20 3v5h-5"/></svg>
+        </button>
+      </div>
+      <p class="mono" id="host-directory"></p>
+      <div id="host-files"></div>
+      <p id="host-status" class="help-text" role="status"></p>
+      <div class="host-actions">
+        <button class="secondary-button" type="button" id="host-cancel">キャンセル</button>
+        <button class="primary-button" type="button" id="host-load" disabled>読み込む</button>
+      </div>
+    </dialog>
+  </body>
+</html>
