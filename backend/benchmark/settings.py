@@ -75,6 +75,22 @@ class H264Settings(SettingsModel):
     bandwidth_kbps: conint(strict=True, ge=0, le=1_000_000) = 0
     max_buffer_mb: conint(strict=True, ge=16, le=4096) = 256
 
+    queue_policy: Literal["fifo", "deadline", "latest"] = "fifo"
+    max_wait_ms: conint(strict=True, ge=1, le=30_000) = 200
+    sync_cameras: bool = True
+
+    @validator("queue_policy")
+    def check_bandwidth(cls, value, values):
+        if value != "fifo" and not values.get("bandwidth_kbps"):
+            raise ValueError("画像の選別には送信帯域の上限を指定してください。")
+        return value
+
+    @validator("sync_cameras", pre=True)
+    def check_sync(cls, value):
+        if not isinstance(value, bool):
+            raise ValueError("カメラ同期はtrue/falseで指定してください。")
+        return value
+
 
 class InitialPoseSettings(SettingsModel):
     mode: Literal["off", "once", "repeat", "advance"] = "off"

@@ -1,4 +1,5 @@
 #include "worker.hpp"
+#include "selection.hpp"
 #include <fstream>
 #include <iostream>
 
@@ -14,6 +15,7 @@ int main(int argc, char ** argv) {
     const std::string mode = config.at("mode");
     if (mode == "delay") worker = std::make_shared<DelayWorker>(config);
     else if (mode == "bandwidth") worker = std::make_shared<BandwidthWorker>(config);
+    else if (mode == "selection") worker = std::make_shared<SelectionWorker>(config);
     else if (mode == "encoder") worker = std::make_shared<EncoderWorker>(config);
     else if (mode == "decoder") worker = std::make_shared<DecoderWorker>(config);
     else throw std::runtime_error("unknown worker mode");

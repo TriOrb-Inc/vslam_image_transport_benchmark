@@ -114,3 +114,51 @@ def test_link_records_are_joined_by_camera_and_pts_instead_of_arrival_order(tmp_
     assert [r.get("bandwidth_ms") for r in records] == [109.0, None, 54.0, None]
     assert records[1]["bandwidth_drop"] == "buffer_limit_drops"
     assert "bandwidth_drop" not in records[3]  # No observation yet.
+
+
+@pytest.mark.parametrize("policy", ["deadline", "latest"])
+def test_raw_selection_preserves_reference_and_encoded_routes(tmp_path, policy):
+    from benchmark.counts import frame_counts
+    session = make_session(tmp_path, count=2, bandwidth_kbps=1000, gop_size=20,
+                           queue_policy=policy, keyframe_mode="staggered", max_wait_ms=125)
+    selector, = [w for w in session._workers if w.role == "selection"]
+    link, = [w for w in session._workers if w.role == "bandwidth"]
+    encoders = [w for w in session._workers if w.role == "sender"]
+    assert selector.config["feedback_topic"] == link.config["feedback_topic"]
+    assert selector.config["sync_cameras"] is True
+    assert selector.config["max_wait_ms"] == 125
+    assert link.config["max_backlog_ms"] == 30000
+    for i, encoder in enumerate(encoders):
+        route = selector.config["streams"][i]
+        assert route["input_topic"] == session.player_mappings[i]["target"]
+        assert route["output_topic"] == encoder.config["input_topic"]
+        assert encoder.config["output_topic"] == link.config["streams"][i]["input_topic"]
+        assert encoder.config["h264"]["keyframe_offset"] == 10 * i
+        encoder.cached = dict(received_frames=4, published_frames=4, dropped_frames=0)
+    counts = dict(received_frames=5, published_frames=4, dropped_frames=1)
+    selector.cached = dict(streams=[counts, counts], dropped_groups=1)
+    snap = session.snapshot()
+    assert snap["selection"]["dropped_groups"] == 1
+    streams = [dict(m, expected_frames=5, received_frames=4) for m in session.mappings]
+    stages = frame_counts(dict(mode="h264", state="finished", streams=streams, transport=snap,
+                               h264=dict(bandwidth_kbps=1000, decoder="local")))[0]["stages"]
+    assert [s["key"] for s in stages][:3] == ["selection", "sender", "bandwidth"]
+    assert stages[0]["dropped"] == 1
+    assert stages[1]["missing"] == 0  # Intentional selection is not input loss.
+
+
+def test_fifo_keeps_original_path_and_has_no_feedback(tmp_path):
+    session = make_session(tmp_path, bandwidth_kbps=1000, queue_policy="fifo")
+    assert not any(w.role == "selection" or "feedback_topic" in w.config for w in session._workers)
+    for sender in (w for w in session._workers if w.role == "sender"):
+        assert sender.config["input_topic"] == session.player_mappings[sender.index]["target"]
+
+
+def test_rates_include_intentionally_skipped_time():
+    from benchmark.counts import encoding_rates
+    run = dict(mode="h264", state="finished", streams=[dict(source=s, expected_frames=200) for s in "ab"],
+               source_frame_rates={"a": 20, "b": 20}, transport=dict(bandwidth={"payload_kbps": 400},
+               streams=[dict(sender=dict(published_frames=120, output_bytes=200000)) for _ in "ab"]))
+    encoding_rates(run)
+    assert run["transport"]["bandwidth"] == dict(payload_kbps=400, generated_kbps=320,
+                                                 encoded_fps_per_camera=12, source_duration_s=10)

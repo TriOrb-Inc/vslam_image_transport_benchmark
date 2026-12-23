@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-from .counts import frame_counts
+from .counts import encoding_rates, frame_counts
 from .dds import history_rates, shm_environment, validate_dds
 from .initial_pose import InitialPose
 from .pose_log import PoseLog
@@ -319,6 +319,7 @@ class RosRuntime:
         if run is not None and run.dds_history is not None:
             result["dds_history"] = run.dds_history.snapshot()
         history_rates(result)
+        encoding_rates(result)
         result["frame_counts"] = frame_counts(result)
         return result
 
@@ -382,6 +383,7 @@ class RosRuntime:
             lambda message: self._transport_error(run, message),
             session_id=run.transport_id,
             output_shm_kib=run.output_shm_kib,
+            player_env=run.player_env,
         )
 
     @staticmethod
@@ -528,7 +530,7 @@ class RosRuntime:
                 if mode != "raw":
                     if wait:
                         transport = run.preparation_transport = self._make_transport(
-                            run, mappings, mode, delay, codec_options, preparation=True)
+                            run, mappings, mode, delay, {**codec_options, "queue_policy": "fifo"}, preparation=True)
                     else:
                         transport = run.transport = self._make_transport(run, mappings, mode, delay, codec_options)
                     transport.start()

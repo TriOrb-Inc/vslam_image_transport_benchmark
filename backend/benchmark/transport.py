@@ -81,7 +81,7 @@ class TransportSession:
     def __init__(self, work_dir: Path, mappings: list[dict[str, str]], mode: str,
                  delay: dict, h264: dict, on_log: Callable[[str], None],
                  on_error: Callable[[str], None], *, session_id: str | None = None,
-                 output_shm_kib: int | None = None):
+                 output_shm_kib: int | None = None, player_env: dict[str, str] | None = None):
         self.work_dir = Path(work_dir)
         self.mappings = [dict(item) for item in mappings]
         self.mode = mode
@@ -100,11 +100,15 @@ class TransportSession:
             for index, item in enumerate(mappings)
         ]
         self._output_shm_kib = output_shm_kib
+        self._player_env = dict(player_env or {})
         self._receiver = receiver_configuration(mappings, h264, output_shm_kib=output_shm_kib)
         # A single sender-side worker serializes all H.264 payloads onto the
         # existing public topics. With no cap the original direct path is used.
         self._limited = mode == "h264" and h264.get("bandwidth_kbps", 0) > 0
         bandwidth_streams = []
+        selection = self._limited and h264.get("queue_policy", "fifo") != "fifo"
+        selected_streams = []
+        feedback = f"/benchmark/run_{self._id}/link_completed"
         for index, item in enumerate(mappings):
             if mode == "delay":
                 jitter_mode = delay.get("jitter_mode", "independent")
@@ -133,14 +137,26 @@ class TransportSession:
                     bandwidth_streams.append({"input_topic": internal, "output_topic": packet_topic})
                     packet_topic = internal
                     settings["expected_receiver"] = f"benchmark_{self._id}_bandwidth_0"
-                self._add_worker(index, "sender", "encoder", self.player_mappings[index]["target"], packet_topic, settings)
+                raw = self.player_mappings[index]["target"]
+                if selection:
+                    selected_streams.append({"input_topic": raw, "output_topic": raw + "/selected"})
+                    raw += "/selected"
+                self._add_worker(index, "sender", "encoder", raw, packet_topic, settings)
             else:
                 raise ValueError(f"未知のtransport mode: {mode}")
         if self._limited:
+            buffer_bytes = int(h264.get("max_buffer_mb", 256)) * 1024 * 1024
+            if selection:
+                self._add_worker(0, "selection", "selection", "", "", {
+                    "streams": selected_streams, "feedback_topic": feedback,
+                    "queue_policy": h264["queue_policy"], "max_wait_ms": h264.get("max_wait_ms", 200),
+                    "sync_cameras": h264.get("sync_cameras", True), "max_buffer_bytes": buffer_bytes,
+                })
             self._add_worker(0, "bandwidth", "bandwidth", "", "", {
                 "streams": bandwidth_streams,
                 "bandwidth_kbps": h264["bandwidth_kbps"],
-                "max_buffer_bytes": int(h264.get("max_buffer_mb", 256)) * 1024 * 1024,
+                "max_buffer_bytes": buffer_bytes,
+                **({"feedback_topic": feedback} if selection else {}),
                 "max_backlog_ms": MAX_BACKLOG_MS,
             })
 
@@ -167,6 +183,9 @@ class TransportSession:
                 env = {**os.environ, "ROS_LOG_DIR": str(self.work_dir / "transport-logs")}
                 if worker.config["mode"] in ("delay", "decoder"):
                     env.update(shm_environment(self.work_dir, self._output_shm_kib))
+                if worker.role == "selection":
+                    # This second raw publisher is on the player's side of the codec.
+                    env.update(self._player_env)
                 worker.process = subprocess.Popen(
                     [executable, worker.config["config_path"]], stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -188,7 +207,7 @@ class TransportSession:
             self._check_sender_settings()
             if self.mode == "h264":
                 connection_deadline = min(deadline, time.monotonic() + 10)
-                senders = [worker for worker in self._workers if worker.role in ("sender", "bandwidth")]
+                senders = [worker for worker in self._workers if worker.role in ("selection", "sender", "bandwidth")]
                 while not all(self._read_stats(worker).get("receiver_connected") for worker in senders):
                     for worker in self._workers:
                         if worker.process.poll() is not None:
@@ -265,10 +284,10 @@ class TransportSession:
         ]
         for worker in self._workers:
             stats = self._read_stats(worker)
-            if worker.role == "bandwidth":
-                result["bandwidth"] = {key: value for key, value in stats.items() if key != "streams"}
+            if worker.role in ("selection", "bandwidth"):
+                result[worker.role] = {key: value for key, value in stats.items() if key != "streams"}
                 for stream, counters in zip(result["streams"], stats.get("streams", [])):
-                    stream["bandwidth"] = counters
+                    stream[worker.role] = counters
             else:
                 result["streams"][worker.index][worker.role] = stats
         return result
@@ -304,11 +323,15 @@ class TransportSession:
     def drain(self, timeout: float, stop_event: threading.Event) -> bool:
         """Stop after input settles and all queued/encoded frames are emitted.
 
-        Finish encoding, then drain the shared link, then flush the decoders.
+        Drain raw selection with its feedback path intact, finish encoding,
+        then drain the shared link and flush the decoders.
         A user stop interrupts the wait and is handled by the caller's cleanup.
         """
         deadline = time.monotonic() + timeout + (MAX_BACKLOG_MS / 1000 if self._limited else 0)
-        for role in ("sender", "bandwidth", "receiver"):
+        if any(w.role == "selection" for w in self._workers):
+            # One group may still be on the wire and another waiting to start.
+            deadline += MAX_BACKLOG_MS / 1000
+        for role in ("selection", "sender", "bandwidth", "receiver"):
             workers = [worker for worker in self._workers if worker.role == role]
             for worker in workers:
                 worker.draining = True

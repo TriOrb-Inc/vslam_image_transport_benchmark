@@ -1,8 +1,8 @@
-import { renderRunMetrics, resetTimingCursor } from "./run-metrics.js?v=6";
+import { renderRunMetrics, resetTimingCursor } from "./run-metrics.js?v=7";
 import { closePoseTopics, renderPoseFields, renderPoseStatus, setupPoseTopics, usesPose } from "./pose-controls.js?v=4";
 import { setupFilePicker, updateClearButton } from "./evaluation-files.js?v=2";
 import { readRunReport, renderSavedEvaluations } from "./run-report.js?v=2";
-import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds } from "./dds-controls.js";
+import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds } from "./dds-controls.js?v=2";
 
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -48,6 +48,7 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
   }
 
   function currentSettings() {
+    const wait = $("h264-max-wait-ms").valueAsNumber;
     return {
       mappings: mappingSettings.map(({ source, target, enabled }) => ({ source, target, enabled })),
       rate: Number($("playback-rate").value),
@@ -74,6 +75,8 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
         bitrate_kbps: Number($("h264-bitrate").value), gop_size: Number($("h264-gop").value),
         keyframe_mode: $("h264-keyframe-mode").value,
         bandwidth_kbps: Number($("h264-bandwidth").value), max_buffer_mb: Number($("h264-buffer-mb").value),
+        queue_policy: $("h264-queue-policy").value, sync_cameras: $("h264-sync-cameras").checked,
+        max_wait_ms: Number.isInteger(wait) && wait >= 1 && wait <= 30000 ? wait : 200,
         preset: $("h264-preset").value, decoder: $("h264-decoder").value,
       },
     };
@@ -99,6 +102,7 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
     restoreDds(settings.dds);
     const delay = settings.delay || {};
     const h264 = settings.h264 || {};
+    $("h264-sync-cameras").checked = h264.sync_cameras !== false;
     const timing = settings.timing || {};
     $("timing-enabled").checked = timing.enabled === true;
     $("save-poses").checked = timing.save_poses === true;
@@ -117,6 +121,8 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
       "h264-crf": h264.crf ?? 23, "h264-qp": h264.qp ?? 23, "h264-bitrate": h264.bitrate_kbps ?? 8000,
       "h264-gop": h264.gop_size ?? 20, "h264-preset": h264.preset || "veryfast",
       "h264-keyframe-mode": h264.keyframe_mode === "staggered" ? "staggered" : "aligned",
+      "h264-queue-policy": ["deadline", "latest"].includes(h264.queue_policy) ? h264.queue_policy : "fifo",
+      "h264-max-wait-ms": h264.max_wait_ms ?? 200,
       "h264-decoder": h264.decoder === "external" ? "external" : "local",
       "h264-bandwidth": h264.bandwidth_kbps ?? 0, "h264-buffer-mb": h264.max_buffer_mb ?? 256,
     };
@@ -170,10 +176,25 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
     renderKeyframePreview(validGop ? gop : 0, staggered);
     $("external-decoder-note").hidden = $("h264-decoder").value !== "external";
     $("prepare-receiver").hidden = $("h264-decoder").value !== "external";
-    $("h264-buffer-field").hidden = !(Number($("h264-bandwidth").value) > 0);
+    renderQueueSettings();
     renderPoseFields();
     renderDdsSettings(selectedMode);
     renderPerTopicDelays();
+  }
+
+  function renderQueueSettings() {
+    const limited = Number($("h264-bandwidth").value) > 0;
+    $("h264-buffer-field").hidden = $("h264-queue-settings").hidden = !limited;
+    const policy = $("h264-queue-policy").value;
+    $("h264-wait-field").hidden = policy !== "deadline";
+    $("h264-sync-field").hidden = policy === "fifo" || streamList().length < 2;
+    $("h264-preparation-help").hidden = policy === "fifo" || $("initial-pose-mode").value === "off";
+    $("h264-raw-buffer-help").hidden = policy === "fifo";
+    $("h264-queue-help").textContent = {
+      fifo: "すべての画像を圧縮し、送信バッファに届いた順に送ります。帯域が不足すると送信待ちが長くなります。",
+      deadline: "圧縮を待つ間に上限を超えた画像を破棄し、残った画像を古い順に圧縮します。",
+      latest: "送信に空きができたとき、圧縮待ちの最新画像だけを選びます。すでに圧縮した画像は順に送ります。",
+    }[policy];
   }
 
   function renderKeyframePreview(gop, staggered) {
@@ -312,7 +333,9 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
     }
     // サーバーでは先頭カメラの指定を具体的なトピック名に解決する。選択方法は保持する。
     if (!current.timing.reference_source && timing.reference_source === streams[0]?.source) timing.reference_source = "";
-    restoreSettings({ ...current, delay: status.delay || current.delay, h264: status.h264 || current.h264,
+    const h264 = { ...(status.h264 || current.h264) };
+    if (!h264.bandwidth_kbps) h264.queue_policy = current.h264.queue_policy;
+    restoreSettings({ ...current, delay: status.delay || current.delay, h264,
       timing, initial_pose: status.initial_pose?.mode && status.initial_pose.mode !== "off"
         ? status.initial_pose : { ...current.initial_pose, mode: "off" },
       dds: status.dds, rate: status.rate, publish_clock: status.publish_clock });
@@ -701,7 +724,12 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
       const gop = h264.gop_size === 1 ? "全Iフレーム" : `GOP ${h264.gop_size}（I + ${staggered ? "最大" : ""}${h264.gop_size - 1} P）`;
       const placement = staggered ? "均等に分散" : "同時";
       const decoder = h264.decoder === "external" ? "外部デコーダー" : "配信ホストで復号";
-      const limit = h264.bandwidth_kbps ? `合計上限 ${h264.bandwidth_kbps.toLocaleString("ja-JP")} kbps` : "帯域制限なし";
+      const selection = h264.queue_policy === "deadline" ? `圧縮前の待ち時間上限 ${h264.max_wait_ms} ms`
+        : h264.queue_policy === "latest" ? "最新画像を優先" : "";
+      const sync = streams.length > 1 && selection ? (h264.sync_cameras === false ? " · カメラ別" : " · 同期組単位") : "";
+      const limit = h264.bandwidth_kbps
+        ? `合計上限 ${h264.bandwidth_kbps.toLocaleString("ja-JP")} kbps · ${selection || "順次配信（FIFO）"}${sync}`
+        : "帯域制限なし";
       return `${modeLabels.h264} · ${quality} · ${gop} · キーフレーム配置 ${placement} · ${decoder} · ${limit}`;
     }
     return `${modeLabels.raw} · 元画像をそのまま配信`;
@@ -798,17 +826,17 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
         const block = create("div", "transport-stream");
         block.append(create("strong", "", cameraName(stream.source || stream.target)));
         const stages = create("div", "transport-stages");
-        for (const stage of ["sender", "bandwidth", "receiver"]) {
+        for (const stage of ["selection", "sender", "bandwidth", "receiver"]) {
           const values = stream[stage];
           if (!values || typeof values !== "object") continue;
           const row = create("div", "transport-stage");
           const title = run.mode === "delay" ? "遅延ノード"
-            : { sender: "送信（エンコード）", bandwidth: "帯域制限", receiver: "受信（デコード）" }[stage];
+            : { selection: "圧縮前の画像選別", sender: "送信（エンコード）", bandwidth: "帯域制限", receiver: "受信（デコード）" }[stage];
           row.append(create("span", "stage-label", title));
           const counts = create("div", "transport-values");
           for (const [label, key] of [["入力", "received_frames"], ["送出", "published_frames"], ["破棄", "dropped_frames"], ["待機", "queued_frames"]]) {
             if (!Number.isFinite(values[key])) continue;
-            const planned = stage === "sender" && key === "received_frames" && Number.isFinite(expected)
+            const planned = stage === (stream.selection ? "selection" : "sender") && key === "received_frames" && Number.isFinite(expected)
               ? ` / bag予定 ${expected.toLocaleString("ja-JP")}枚` : "";
             counts.append(create("span", "", `${label} ${values[key].toLocaleString("ja-JP")}枚${planned}`));
           }
@@ -823,7 +851,8 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
           const durations = [values.duration_mean_ms, values.duration_p95_ms, values.duration_max_ms];
           if (durations.some(Number.isFinite)) {
             const times = durations.map((value) => Number.isFinite(value) ? value.toFixed(2) : "—").join(" / ");
-            row.append(create("p", "stage-duration", `${run.mode === "delay" ? "滞留" : "処理"} 平均 / p95※ / 最大: ${times} ms`));
+            const label = stage === "selection" ? "圧縮前の待ち時間" : run.mode === "delay" ? "滞留" : "処理";
+            row.append(create("p", "stage-duration", `${label} 平均 / p95※ / 最大 ${times} ms`));
           }
           if (values.error) row.append(create("p", "preview-error", values.error));
           stages.append(row);
@@ -979,6 +1008,7 @@ import { ddsSettings, renderDdsResults, renderDdsSettings, restoreDds, setupDds 
       return null;
     }
     const settings = currentSettings();
+    if (!settings.h264.bandwidth_kbps) settings.h264.queue_policy = "fifo";
     const targets = mappings.map(({ target }) => target);
     const packets = selectedMode === "h264" ? targets.map((topic) => topic + "/ffmpeg") : [];
     if (targets.some((target) => reservedTopics.includes(target) || packets.includes(target))) {

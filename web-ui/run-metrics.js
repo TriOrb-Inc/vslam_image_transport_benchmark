@@ -133,11 +133,39 @@ function renderTiming(status, cameraName) {
   drawTiming();
 }
 
+function renderSelection(selection) {
+  $("selection-metrics").hidden = !selection;
+  if (!selection) return;
+  const frames = [
+    ["入力（枚）", count(selection.received_frames)], ["圧縮へ（枚）", count(selection.published_frames)],
+    ["待機（枚）", count(selection.queued_frames)], ["破棄（枚）", count(selection.dropped_frames)],
+    ["待ち時間 p95", selection.published_frames > 0 ? decimal(selection.duration_p95_ms, " ms") : "—"],
+  ];
+  if (selection.sync_cameras) {
+    frames.push(["圧縮へ（組）", count(selection.published_groups)], ["同期成立後の破棄（組）", count(selection.dropped_groups)]);
+  }
+  values("selection-frames", frames);
+  const drops = [
+    ["期限超過", selection.expired_frames], ["最新画像に置換", selection.replaced_frames],
+    ["同期不成立", selection.incomplete_frames], ["バッファ超過", selection.buffer_limit_frames],
+    ["停止時の破棄", selection.cancelled_frames],
+  ].filter(([, value]) => value > 0);
+  $("selection-drops").hidden = !drops.length;
+  values("selection-drops", drops.map(([label, value]) => [label, count(value) + "枚"]));
+  const start = selection.sync_cameras ? "各組の先頭画像" : "各画像";
+  $("selection-wait").textContent = `待ち時間は${start}の到着から圧縮に渡すまでです。p95は圧縮に渡した直近最大2,048枚で集計します。圧縮後の破棄は送信帯域の欄で確認できます。`;
+}
+
 function renderBandwidth(bandwidth, formatSize) {
   $("bandwidth-metrics").hidden = !bandwidth;
   if (!bandwidth) return;
   values("bandwidth-packets", [
     ["上限", `${count(bandwidth.bandwidth_kbps)} kbps`],
+    ...(Number.isFinite(bandwidth.source_duration_s) ? [
+      ["平均生成量", decimal(bandwidth.generated_kbps, " kbps")],
+      ["1眼あたりの平均符号化速度", decimal(bandwidth.encoded_fps_per_camera, " fps")],
+      ["基準の再生時間", decimal(bandwidth.source_duration_s, " 秒")],
+    ] : []),
     ["H.264平均送出レート", decimal(bandwidth.payload_kbps, " kbps")],
     ["入力", count(bandwidth.received_frames)], ["送出", count(bandwidth.published_frames)],
     ["待機", count(bandwidth.queued_frames)], ["破棄", count(bandwidth.dropped_frames)],
@@ -156,6 +184,9 @@ function renderBandwidth(bandwidth, formatSize) {
   $("bandwidth-wait").textContent = bandwidth.published_frames > 0
     ? `帯域制限ノード内の滞留時間（平均 / 直近最大2,048件のp95 / 最大） ${durations.map(value => decimal(value)).join(" / ")} ms。送出レートは映像データのみで計算します。実回線の通信時間やDDSのヘッダー・再送は計測対象外です。`
     : "送出後に帯域制限ノード内の滞留時間を表示します。";
+  if (Number.isFinite(bandwidth.source_duration_s)) {
+    $("bandwidth-wait").textContent += " 平均生成量と符号化速度の分母は、各眼の本計測予定枚数を再生時の入力fpsで割った値の最大です。";
+  }
 }
 
 function renderFrames(frames, cameraName, external) {
@@ -186,6 +217,7 @@ function renderFrames(frames, cameraName, external) {
 
 export function renderRunMetrics(status, cameraName, formatSize) {
   renderTiming(status, cameraName);
+  renderSelection(status.transport?.selection);
   renderBandwidth(status.transport?.bandwidth, formatSize);
   const external = status.mode === "h264" && status.h264?.decoder === "external";
   renderFrames(status.frame_counts, cameraName, external);

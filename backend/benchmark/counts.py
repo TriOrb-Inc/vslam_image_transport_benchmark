@@ -58,6 +58,29 @@ def slam_counts(request: CounterImport) -> dict:
     return result
 
 
+def encoding_rates(run: dict) -> None:
+    """Normalize all encoders to the source timeline, including discarded images."""
+    if run["mode"] != "h264" or run["state"] != "finished" or not run["streams"]:
+        return
+    link = run.get("transport", {}).get("bandwidth")
+    if not link or run.get("frame_rate_fallback_sources"):
+        return
+    spans = []
+    for item in run["streams"]:
+        rate = run.get("source_frame_rates", {}).get(item["source"])
+        if not rate or not item.get("expected_frames"):
+            return
+        spans.append(item["expected_frames"] / rate)
+    encoders = [entry.get("sender", {}) for entry in run["transport"]["streams"]]
+    if len(encoders) != len(spans) or any("output_bytes" not in e or "published_frames" not in e
+                                          for e in encoders):
+        return
+    seconds = max(spans)
+    link.update(source_duration_s=seconds,
+                generated_kbps=sum(e["output_bytes"] for e in encoders) * 8 / 1000 / seconds,
+                encoded_fps_per_camera=sum(e["published_frames"] for e in encoders) / len(encoders) / seconds)
+
+
 def frame_counts(run: dict) -> list[dict]:
     transports = {r["source"]: r for r in run.get("transport", {}).get("streams", [])}
     result = []
@@ -79,6 +102,8 @@ def frame_counts(run: dict) -> list[dict]:
         if run["mode"] != "raw":
             chain = [("sender", "遅延" if run["mode"] == "delay" else "エンコード")]
             if run["mode"] == "h264":
+                if "selection" in link:
+                    chain.insert(0, ("selection", "圧縮前の画像選別"))
                 if run["h264"]["bandwidth_kbps"]:
                     chain.append(("bandwidth", "帯域制限"))
                 chain.append(("receiver", "デコード" if run["h264"]["decoder"] == "local" else "外部デコード"))

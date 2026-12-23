@@ -327,6 +327,94 @@ def test_keyframe_mode_ui(tmp_path, make_bag):
         expect(item("#run-description")).to_contain_text("即時中継")
 
 
+def test_queue_policy_ui(tmp_path, make_bag):
+    with measured_page(tmp_path, make_bag) as (page, runtime, _):
+        item = page.locator
+        policy = item("#h264-queue-policy")
+        wait = item("#h264-max-wait-ms")
+        sync = item("#h264-sync-cameras")
+        bandwidth = item("#h264-bandwidth")
+        item("#tab-h264").click()
+        expect(policy).to_be_hidden()
+        bandwidth.fill("1000")
+        expect(policy).to_have_value("fifo")
+        expect(wait).to_be_hidden()
+        expect(sync).to_be_hidden()
+        expect(item("#dds-selection-help")).to_be_hidden()
+        item("#h264-keyframe-mode").select_option("staggered")
+        policy.select_option("deadline")
+        expect(item("#dds-selection-help")).to_be_visible()
+        expect(wait).to_have_value("200")
+        expect(sync).to_be_checked()
+        item("#initial-pose-mode").select_option("once")
+        expect(item("#h264-preparation-help")).to_be_visible()
+        item("#initial-pose-mode").select_option("off")
+        expect(item("#h264-preparation-help")).to_be_hidden()
+        for invalid in ("0", "30001", "0.5", ""):
+            wait.fill(invalid)
+            item("#play").click()
+            assert not runtime.calls
+        wait.fill("150")
+        sync.uncheck()
+        page.reload()
+        expect(policy).to_have_value("deadline")
+        expect(wait).to_have_value("150")
+        expect(sync).not_to_be_checked()
+        item("#mapping-panel > summary").click()
+        camera = item("#mappings .mapping-label input").first
+        camera.uncheck()
+        expect(sync).to_be_hidden()
+        camera.check()
+        sync.check()
+        item("#dds-statistics").check()
+        page.set_viewport_size({"width": 320, "height": 820})
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        item("#play").click()
+        for field in (policy, wait, sync):
+            expect(field).to_be_disabled()
+        expect(item("#stop")).to_be_enabled()
+        h264 = runtime.current["h264"]
+        assert h264["queue_policy"] == "deadline" and h264["max_wait_ms"] == 150
+        assert h264["sync_cameras"] and h264["keyframe_mode"] == "staggered"
+        runtime.current["dds_history"] = dict(state="closed", streams=[])
+        runtime.current["transport"]["selection"] = dict(
+            sync_cameras=True, received_frames=8, published_frames=6, dropped_frames=2,
+            queued_frames=0, expired_frames=2, published_groups=3, dropped_groups=1, duration_p95_ms=145.67)
+        runtime.current["transport"]["streams"][0]["selection"] = dict(
+            received_frames=4, published_frames=3, dropped_frames=1, expired_frames=1)
+        item("#stop").click()
+        expect(policy).to_be_enabled()
+        saved = Path(runtime.current["result_file"]).name
+        # 非表示の待ち時間の無効値は「最新画像を優先」の配信を妨げない。
+        wait.fill("0")
+        policy.select_option("latest")
+        expect(wait).to_be_hidden()
+        sync.uncheck()
+        item("#play").click()
+        expect(item("#stop")).to_be_enabled()
+        assert runtime.current["h264"]["queue_policy"] == "latest"
+        assert not runtime.current["h264"]["sync_cameras"]
+        item("#nav-evaluation").click()
+        expect(item("#run-description")).to_contain_text("最新画像を優先 · カメラ別")
+        select_host_files(page, "run", saved)
+        expect(item("#run-description")).to_contain_text("圧縮前の待ち時間上限 150 ms · 同期組単位")
+        expect(item("#selection-frames")).to_contain_text("同期成立後の破棄（組） 1")
+        expect(item("#selection-frames")).to_contain_text("145.67 ms")
+        expect(item("#selection-drops")).to_contain_text("期限超過 2枚")
+        expect(item("#dds-metrics")).to_contain_text("圧縮前に間引いた画像")
+        item("#transport-details summary").click()
+        expect(item("#transport-metrics")).to_contain_text("圧縮前の画像選別")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        item("#nav-playback").click()
+        item("#stop").click()
+        bandwidth.fill("0")
+        expect(item("#dds-selection-help")).to_be_hidden()
+        expect(policy).to_be_hidden()
+        item("#play").click()
+        expect(item("#stop")).to_be_enabled()
+        assert runtime.current["h264"]["queue_policy"] == "fifo"
+
+
 def test_timing_ui(tmp_path, make_bag):
     with measured_page(tmp_path, make_bag) as (page, runtime, client):
         item = page.locator

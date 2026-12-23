@@ -13,6 +13,7 @@
   <depend>rclcpp</depend>
   <depend>fastrtps</depend>
   <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
   <depend>ffmpeg_encoder_decoder</depend>
   <depend>ffmpeg_image_transport_msgs</depend>
   <depend>nlohmann_json</depend>

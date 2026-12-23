@@ -266,3 +266,27 @@ def test_invalid_dds_settings_rejected(experiment_service, bad):
     client, runtime, _ = experiment_service
     res = client.post("/api/play", json=payload(mode="delay", dds=bad))
     assert res.status_code == 422 and not runtime.calls
+
+
+@pytest.mark.parametrize("policy", ["fifo", "deadline", "latest"])
+def test_h264_queue_policy(experiment_service, policy):
+    client, runtime, _ = experiment_service
+    settings = dict(bandwidth_kbps=1000, queue_policy=policy, max_wait_ms=250,
+                    keyframe_mode="staggered", sync_cameras=False)
+    response = client.post("/api/play", json=payload(mode="h264", h264=settings))
+    assert response.status_code == 200, response.text
+    actual = runtime.calls[-1][-1]["h264"]
+    assert all(actual[k] == v for k, v in settings.items())
+
+
+@pytest.mark.parametrize("override", [
+    {"queue_policy": "discard"}, {"bandwidth_kbps": 0, "queue_policy": "latest"},
+    {"max_wait_ms": 0}, {"max_wait_ms": 30001}, {"max_wait_ms": True},
+    {"max_wait_ms": 125.5}, {"sync_cameras": "false"}, {"sync_cameras": 1},
+])
+def test_h264_invalid_queue_settings(experiment_service, override):
+    client, runtime, _ = experiment_service
+    settings = {"bandwidth_kbps": 1000, "queue_policy": "deadline", **override}
+    response = client.post("/api/play", json=payload(mode="h264", h264=settings))
+    assert response.status_code == 422
+    assert not runtime.calls

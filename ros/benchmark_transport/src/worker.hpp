@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <std_msgs/msg/u_int32.hpp>
 #include <ffmpeg_encoder_decoder/decoder.hpp>
 #include <ffmpeg_image_transport_msgs/msg/ffmpeg_packet.hpp>
 
@@ -20,6 +21,7 @@ using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 using Image = sensor_msgs::msg::Image;
 using Packet = ffmpeg_image_transport_msgs::msg::FFMPEGPacket;
+using LinkCompletion = std_msgs::msg::UInt32;
 
 // One worker per camera for encoding/decoding and delays; the optional
 // bandwidth worker is shared by every camera in the run.
@@ -112,6 +114,8 @@ class BandwidthWorker : public Worker {
   };
   void receive(size_t camera, Packet::SharedPtr packet);
   void drop(size_t camera, const Packet & packet, const char * reason);
+  void complete(size_t camera);
+  rclcpp::Publisher<LinkCompletion>::SharedPtr feedback_;
   std::vector<rclcpp::Publisher<Packet>::SharedPtr> publishers_;
   std::vector<rclcpp::Subscription<Packet>::SharedPtr> subscriptions_;
   std::deque<Entry> queue_;

@@ -32,6 +32,9 @@ export function restoreDds(settings) {
 
 export function renderDdsSettings(mode) {
   const external = mode === "h264" && $("h264-decoder").value === "external";
+  const selection = mode === "h264" && Number($("h264-bandwidth").value) > 0 && $("h264-queue-policy").value !== "fifo";
+  $("dds-selection-help").hidden = !selection;
+  $("dds-player-shm").setAttribute("aria-describedby", selection ? "shm-help dds-selection-help" : "shm-help");
   $("dds-output-field").hidden = $("dds-output-help").hidden = mode === "raw";
   $("dds-output-label").textContent = mode === "delay" ? "遅延中継側" : external ? "外部デコーダー側" : "デコーダー側";
   $("dds-output-help").textContent = external
@@ -56,7 +59,9 @@ export function renderDdsResults(container, run, cameraName) {
     || !(config.statistics || config.player_shm_kib || config.output_shm_kib);
   if (container.hidden) return;
   const history = run.dds_history;
-  const signature = JSON.stringify([run.run_id, config, history, run.state]);
+  const thinning = run.mode === "h264" && run.h264?.bandwidth_kbps > 0
+    && ["latest", "deadline"].includes(run.h264.queue_policy);
+  const signature = JSON.stringify([run.run_id, config, history, run.state, thinning]);
   if (container.ddsSignature === signature) return;
   container.ddsSignature = signature;
   const output = run.mode === "delay" ? "中継" : run.h264?.decoder === "external" ? "外部復号コマンド" : "復号";
@@ -71,6 +76,7 @@ export function renderDdsResults(container, run, cameraName) {
     return;
   }
   const warn = new Set();
+  if (thinning) warn.add("本計測の受信率はbagの予定枚数を基準にするため、圧縮前に間引いた画像も受信率の低下に含まれます。");
   const scroll = element("div", undefined, "metrics-scroll");
   scroll.tabIndex = 0;
   const table = element("table", undefined, "run-table");

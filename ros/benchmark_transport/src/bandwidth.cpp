@@ -25,6 +25,9 @@ BandwidthWorker::BandwidthWorker(const Json & config)
   stats_["backlog_limit_drops"] = 0;
   stats_["cancelled_frames"] = 0;
   stats_["streams"] = Json::array();
+  if (config.contains("feedback_topic")) {
+    feedback_ = create_publisher<LinkCompletion>(config.at("feedback_topic"), rclcpp::QoS(128).reliable());
+  }
   for (const auto & stream : config.at("streams")) {
     const size_t camera = publishers_.size();
     stats_["streams"].push_back({
@@ -38,6 +41,15 @@ BandwidthWorker::BandwidthWorker(const Json & config)
   }
 }
 
+// Selection admits at most one batch at a time. Every terminal outcome
+// releases exactly one camera, including the link's emergency safety limits.
+void BandwidthWorker::complete(size_t camera) {
+  if (!feedback_) return;
+  LinkCompletion msg;
+  msg.data = camera;
+  feedback_->publish(msg);
+}
+
 void BandwidthWorker::drop(size_t camera, const Packet & packet, const char * reason) {
   const auto bytes = packet.data.size();
   increment(stats_, reason);
@@ -48,6 +60,7 @@ void BandwidthWorker::drop(size_t camera, const Packet & packet, const char * re
   increment(stream, "dropped_bytes", bytes);
   write_record({{"camera", camera}, {"pts", packet.pts},
                 {"bandwidth_ms", nullptr}, {"bandwidth_drop", reason}});
+  complete(camera);
 }
 
 void BandwidthWorker::receive(size_t camera, Packet::SharedPtr packet) {
@@ -97,6 +110,7 @@ void BandwidthWorker::service() {
     const double elapsed = elapsed_ms(first_input_);
     if (elapsed > 0) stats_["payload_kbps"] = stats_["output_bytes"].get<uint64_t>() * 8.0 / elapsed;
     bytes_ -= size;
+    complete(entry.camera);
     queue_.pop_front();
     if (!queue_.empty()) {
       // Compensate for at most one 1 ms timer tick. A stalled process must not
@@ -117,7 +131,7 @@ size_t BandwidthWorker::subscribers() const {
 }
 
 void BandwidthWorker::update_status() {
-  bool connected = true;
+  bool connected = !feedback_ || feedback_->get_subscription_count() > 0;
   for (size_t i = 0; i < publishers_.size(); ++i) {
     auto & stream = stats_["streams"][i];
     packet_connection(publishers_[i], stream);

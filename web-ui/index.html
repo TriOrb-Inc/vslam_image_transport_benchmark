@@ -8,7 +8,7 @@
     <title>Image transport benchmark</title>
     <link rel="stylesheet" href="/styles.css?v=19">
     <link rel="stylesheet" href="/evaluation.css?v=4">
-    <script type="module" src="/app.js?v=17"></script>
+    <script type="module" src="/app.js?v=18"></script>
     <script type="module" src="/evaluation.js?v=5"></script>
   </head>
   <body>
@@ -207,16 +207,39 @@
                   <p>カメラ別のIフレーム番号（先頭は0）</p>
                   <dl id="keyframe-positions"></dl>
                   <p id="keyframe-overlap" hidden>GOPがカメラ数より小さいため、一部のカメラでIフレームが重なります。</p>
-                  <p>フレームレートの違いや入力の欠落により、実際の時間間隔は変わります。</p>
+                  <p>番号は圧縮した画像だけを数えます。フレームレートや間引きにより、実際の時間間隔は変わります。</p>
                 </div>
                 <label class="setting-field" for="h264-preset">エンコード速度<select id="h264-preset"><option value="ultrafast">ultrafast</option><option value="superfast">superfast</option><option value="veryfast" selected>veryfast</option><option value="faster">faster</option><option value="fast">fast</option><option value="medium">medium</option><option value="slow">slow</option><option value="slower">slower</option><option value="veryslow">veryslow</option></select><span class="help-text">遅い設定ほど処理負荷が増えます。低遅延設定・先読みなしで動作します。</span></label>
                 <label class="setting-field" for="h264-bandwidth">送信帯域の上限（全カメラ合計）
                   <span class="input-with-unit"><input id="h264-bandwidth" type="number" min="0" max="1000000" step="1" value="0" aria-describedby="bandwidth-help" required><span>kbps</span></span>
                 </label>
-                <p class="help-text" id="bandwidth-help">0で制限なし。H.264のデータ量に応じて配信側で送出を遅らせます。別ホストでは、さらに実回線の遅延が加わります。</p>
+                <p class="help-text" id="bandwidth-help">0で制限なし。上限を指定すると、H.264のデータ量に応じて配信側で送出を遅らせ、帯域不足時の配信方式を選べます。別ホストでは、さらに実回線の遅延が加わります。</p>
+                <div id="h264-queue-settings" hidden>
+                  <label class="setting-field" for="h264-queue-policy">帯域不足時の配信方式
+                    <select id="h264-queue-policy" aria-describedby="h264-queue-help" aria-controls="h264-wait-field h264-sync-field">
+                      <option value="fifo">順次配信（FIFO）</option>
+                      <option value="deadline">待ち時間を制限</option>
+                      <option value="latest">最新画像を優先</option>
+                    </select>
+                  </label>
+                  <p class="help-text" id="h264-queue-help"></p>
+                  <label class="setting-field" id="h264-wait-field" for="h264-max-wait-ms" hidden>圧縮前の最大待ち時間
+                    <span class="input-with-unit"><input id="h264-max-wait-ms" type="number" min="1" max="30000" step="1" value="200" aria-describedby="h264-wait-help" required><span>ms</span></span>
+                    <span class="help-text" id="h264-wait-help">1〜30,000 ms。画像の到着から圧縮に渡すまでを測ります。同期時は組の先頭画像の到着が起点です。姿勢の鮮度（AoI）はこの値を超えることがあります。</span>
+                  </label>
+                  <div id="h264-sync-field" hidden>
+                    <label class="toggle-row"><span>カメラ間の同期を維持</span>
+                      <input type="checkbox" id="h264-sync-cameras" role="switch" checked aria-describedby="h264-sync-help">
+                      <span class="switch-track" aria-hidden="true"></span>
+                    </label>
+                    <p class="help-text" id="h264-sync-help">ONでは、選択した全カメラの撮影時刻（header.stamp）が一致する組だけを配信します。時刻が揃わないデータではOFFにして、カメラごとに画像を選んでください。</p>
+                  </div>
+                  <p class="help-text" id="h264-preparation-help" hidden>初回姿勢待ちの間は順次配信し、本計測から画像を間引きます。</p>
+                </div>
                 <label class="setting-field" id="h264-buffer-field" for="h264-buffer-mb" hidden>送信バッファ上限（全カメラ合計）
                   <span class="input-with-unit"><input id="h264-buffer-mb" type="number" min="16" max="4096" step="1" value="256" required><span>MiB</span></span>
-                  <span class="help-text">バッファ上限または30秒分の送信待ちを超える新着パケットを破棄します。</span>
+                  <span class="help-text" id="h264-raw-buffer-help" hidden>圧縮前と圧縮後のバッファにそれぞれ同じ上限を適用します。</span>
+                  <span class="help-text">圧縮後は、バッファ上限または30秒分の送信待ちを超える新着パケットを破棄します。</span>
                 </label>
                 <label class="setting-field" for="h264-decoder">デコードする場所<select id="h264-decoder"><option value="local">配信ホスト — この画面で画像を確認</option><option value="external">外部デコーダー — SLAM側で受信</option></select></label>
                 <p class="help-text" id="external-decoder-note" hidden>配信開始前に、受信側でカメラごとのコマンドを別々の端末で起動してください。別ホストを使う場合は双方で <code>ROS_LOCALHOST_ONLY=0</code> に設定し、<code>ROS_DOMAIN_ID</code> を合わせます。探索できない場合は <code>ROS_STATIC_PEERS</code> に相手のIPを指定できます。姿勢の計測には配信ホストへ姿勢を返してください。</p>
@@ -230,6 +253,7 @@
               <label class="setting-field" for="dds-player-shm">rosbag 再生側
                 <select id="dds-player-shm" aria-describedby="shm-help"></select>
               </label>
+              <p class="help-text" id="dds-selection-help" hidden>圧縮前の画像選別ノードにも、再生側と同じ設定を適用します。セグメントは各プロセスで個別に確保します。</p>
               <label class="setting-field" id="dds-output-field" for="dds-output-shm" hidden>
                 <span id="dds-output-label">中継側</span>
                 <select id="dds-output-shm" aria-describedby="dds-output-help"></select>
@@ -465,6 +489,12 @@
                   <p id="timing-cursor" class="metrics-caption"></p>
                 </figure>
                 <p class="help-text">E2Eは基準画像の配信から同じ撮影時刻の姿勢を配信ホストで受け取るまでの時間です。AoIは最新の姿勢に対応する画像の配信からの経過時間です。最後の画像配信まで集計し、姿勢が届く前の期間は超過率から除きます。</p>
+              </section>
+              <section id="selection-metrics" aria-labelledby="selection-heading" hidden>
+                <h4 id="selection-heading">圧縮前の画像選別（全カメラ合計）</h4>
+                <div class="metric-values" id="selection-frames"></div>
+                <div class="metric-values" id="selection-drops"></div>
+                <p class="help-text" id="selection-wait"></p>
               </section>
               <section id="bandwidth-metrics" aria-labelledby="bandwidth-heading" hidden>
                 <h4 id="bandwidth-heading">送信帯域（全カメラ合計）</h4>
