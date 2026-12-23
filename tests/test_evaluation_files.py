@@ -26,7 +26,9 @@ def client(tmp_path):
 ])
 def test_list_and_read_evaluation_file(client, tmp_path, kind, directory, name):
     endpoint = f"/api/evaluation-files/{kind}"
-    assert client.get(endpoint).json() == {"directory": directory, "files": []}
+    locations = {"estimate": "result/runs、assets/estimates", "keyframe": "assets/keyframes"}
+    initial = locations.get(kind, directory)
+    assert client.get(endpoint).json() == {"directory": initial, "files": []}
     folder = tmp_path / directory
     folder.mkdir(parents=True, exist_ok=True)
     payload = b'{"run":{"mode":"raw"}}\n' if kind == "run" else b"1 0 0 0 0 0 0 1\r\n"
@@ -36,7 +38,7 @@ def test_list_and_read_evaluation_file(client, tmp_path, kind, directory, name):
     (folder / ("wrong.txt" if kind == "run" else "wrong.json")).write_text("other")
     listing = client.get(endpoint)
     assert listing.headers["cache-control"] == "no-store"
-    assert listing.json() == {"directory": directory, "files": [{
+    assert listing.json() == {"directory": initial + "、" + directory if kind in locations else directory, "files": [{
         "name": name,
         "size_bytes": len(payload),
         "modified_at": datetime.fromtimestamp(1700000000, timezone.utc).isoformat(),
@@ -87,3 +89,27 @@ def test_folder_symlinks_are_rejected_even_after_listing(client, tmp_path):
     base.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
     assert client.get(endpoint).json()["files"] == []
     assert client.get(endpoint + "/content", params={"name": "estimate.txt"}).status_code == 404
+
+
+def test_only_exact_run_trajectory_is_selectable_alongside_adapter(client, tmp_path):
+    result = tmp_path / "result"
+    endpoint = "/api/evaluation-files/estimate"
+    folder = result / "poses" / ("a" * 32)
+    folder.mkdir(parents=True)
+    (folder / "trajectory.txt").write_text("1 0 0 0 0 0 0 1")
+    (folder / "observations.csv").write_text("private")
+    name = f"poses/{folder.name}/trajectory.txt"
+    assert [f["name"] for f in client.get(endpoint).json()["files"]] == [name]
+    assert client.get(endpoint + "/content", params={"name": name}).text == "1 0 0 0 0 0 0 1"
+    legacy = result / "triorb_adapter" / "captures"
+    legacy.mkdir(parents=True)
+    (legacy / "older.tum").write_text("legacy")
+    assert {f["name"] for f in client.get(endpoint).json()["files"]} == {name, "older.tum"}
+    for filename in ("observations.csv", "metadata.json", "../trajectory.txt", "other.txt"):
+        assert client.get(endpoint + "/content", params={
+            "name": f"poses/{folder.name}/{filename}"}).status_code == 404
+    assert client.get("/api/evaluation-files/gt/content", params={"name": name}).status_code == 404
+    folder.rename(tmp_path / "other")
+    folder.symlink_to(tmp_path / "other", target_is_directory=True)
+    assert client.get(endpoint + "/content", params={"name": name}).status_code == 404
+    assert [f["name"] for f in client.get(endpoint).json()["files"]] == ["older.tum"]

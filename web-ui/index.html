@@ -6,10 +6,10 @@
     <meta name="color-scheme" content="dark">
     <meta name="description" content="ROS 2 rosbag の画像を配信し、TUM形式の軌跡でSLAMの推定精度を比較するベンチマークコンソール。">
     <title>Image transport benchmark</title>
-    <link rel="stylesheet" href="/styles.css?v=14">
-    <link rel="stylesheet" href="/evaluation.css?v=3">
-    <script type="module" src="/app.js?v=11"></script>
-    <script type="module" src="/evaluation.js?v=4"></script>
+    <link rel="stylesheet" href="/styles.css?v=19">
+    <link rel="stylesheet" href="/evaluation.css?v=4">
+    <script type="module" src="/app.js?v=17"></script>
+    <script type="module" src="/evaluation.js?v=5"></script>
   </head>
   <body>
     <svg width="0" height="0" aria-hidden="true" class="file-icons">
@@ -87,27 +87,73 @@
                 <span>×</span>
               </div>
             </div>
-            <label class="toggle-row"><span>/clock を配信</span><input type="checkbox" id="publish-clock" role="switch" aria-describedby="clock-help"><span class="switch-track" aria-hidden="true"></span></label>
-            <p class="clock-note help-text" id="clock-help">画像のタイムスタンプは記録時の値を保持します。<code>/clock</code> は記録時刻を配信するオプションです。受信側で <code>use_sim_time</code> が有効な場合に利用されます。</p>
+            <div class="initial-pose-settings experiment-settings">
+              <label class="setting-field" for="initial-pose-mode">初回姿勢までの画像配信
+                <select id="initial-pose-mode" aria-describedby="initial-pose-help" aria-controls="initial-pose-fields pose-guidance">
+                  <option value="off">待たずに再生</option>
+                  <option value="once">先頭の画像を1回だけ送る</option>
+                  <option value="repeat">先頭の画像を繰り返す</option>
+                  <option value="advance">少しずつ先へ進める</option>
+                </select>
+              </label>
+              <div id="initial-pose-fields" hidden>
+                <p class="help-text" id="initial-pose-help"></p>
+                <label class="setting-field" for="initial-pose-timeout-sec">タイムアウト
+                  <span class="input-with-unit"><input id="initial-pose-timeout-sec" type="number" min="0.001" step="any" value="90" required aria-describedby="initial-pose-timeout-help"><span>秒</span></span>
+                </label>
+                <p class="help-text" id="initial-pose-timeout-help">最初の画像配信からこの時間内に有効な姿勢が届かなければ、再生を終了します。待機中の画像と姿勢は本計測から除外します。</p>
+              </div>
+            </div>
 
             <div class="timing-settings experiment-settings">
-              <label class="toggle-row"><span>SLAMの遅延・鮮度を計測</span><input type="checkbox" id="timing-enabled" role="switch" aria-controls="timing-fields" aria-describedby="timing-help"><span class="switch-track" aria-hidden="true"></span></label>
-              <p class="help-text" id="timing-help">画像入力から姿勢受信までの遅延（E2E）と、受信済みの最新の姿勢がどれだけ古いか（AoI）を測ります。</p>
+              <label class="toggle-row"><span>姿勢ログを保存</span><input type="checkbox" id="save-poses" role="switch" aria-controls="timing-fields timing-tail-setting pose-guidance" aria-describedby="pose-log-help"><span class="switch-track" aria-hidden="true"></span></label>
+              <p class="help-text" id="pose-log-help" hidden>全受信記録をCSVに、本計測で基準画像と時刻が一致した有効な姿勢をTUM形式で保存します。SLAM評価の「推定軌跡」からホスト上の軌跡を選べます。</p>
               <div id="timing-fields" hidden>
-                <label class="setting-field" for="timing-topic">姿勢トピック<input id="timing-topic" type="text" value="/public_pose" required spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="stamp-help"></label>
+                <div class="setting-field">
+                  <div class="pose-topic-heading">
+                    <label for="timing-topic">姿勢トピック</label>
+                    <button type="button" class="text-button" id="pose-topics-button" aria-controls="pose-topics" aria-expanded="false">候補を表示</button>
+                  </div>
+                  <input id="timing-topic" type="text" value="/public_pose" required spellcheck="false" autocomplete="off" autocapitalize="off" aria-describedby="stamp-help">
+                  <div id="pose-topics" hidden>
+                    <p class="help-text" id="pose-topics-message" role="status"></p>
+                    <div id="pose-topic-choices"></div>
+                  </div>
+                </div>
                 <label class="setting-field" for="timing-message-type">姿勢のメッセージ型
-                  <select id="timing-message-type"><option value="pose">geometry_msgs/msg/PoseStamped</option><option value="odometry">nav_msgs/msg/Odometry</option></select>
+                  <select id="timing-message-type">
+                    <option value="auto">自動判別</option>
+                    <option value="pose">geometry_msgs/msg/PoseStamped</option>
+                    <option value="pose_covariance">geometry_msgs/msg/PoseWithCovarianceStamped</option>
+                    <option value="odometry">nav_msgs/msg/Odometry</option>
+                    <option value="transform">geometry_msgs/msg/TransformStamped</option>
+                  </select>
                 </label>
                 <label class="setting-field" for="timing-reference-source">基準カメラ（配信元）
                   <select id="timing-reference-source"><option value="">選択中の先頭カメラ</option></select>
                 </label>
-                <p class="help-text" id="stamp-help">基準画像と同じ撮影時刻を header.stamp に持つ姿勢を購読します。予測時刻を返すSLAMでは観測時刻に補正したトピックを指定してください。</p>
-                <div class="setting-grid">
-                  <label class="setting-field" for="timing-period-ms">AoIの集計周期<span class="input-with-unit"><input id="timing-period-ms" type="number" min="1" max="1000" step="1" value="50" required><span>ms</span></span></label>
-                  <label class="setting-field" for="timing-threshold-ms">AoIのしきい値<span class="input-with-unit"><input id="timing-threshold-ms" type="number" min="1" max="60000" step="1" value="200" required><span>ms</span></span></label>
-                </div>
-                <label class="setting-field" for="timing-tail-ms">配信終了後に姿勢を待つ時間<span class="input-with-unit"><input id="timing-tail-ms" type="number" min="0" max="30000" step="1" value="2000" required><span>ms</span></span></label>
               </div>
+              <div class="help-text" id="pose-guidance" hidden>
+                <div id="pose-current" hidden>
+                  <p>使用する姿勢　<code id="pose-current-topic"></code></p>
+                  <p>基準カメラ　<code id="pose-current-source"></code></p>
+                  <p>再生前に「姿勢ログを保存」をオンにすると変更できます。設定後はオフに戻せます。</p>
+                </div>
+                <p id="pose-topic-example"><code>/public_pose</code> は設定例です。お使いのSLAMが配信するトピックを指定してください。</p>
+                <p id="stamp-help">姿勢の <code>header.stamp</code> は、配信した基準画像とナノ秒まで一致させてください。</p>
+                <details>
+                  <summary>別ホストや独自のSLAMで使うとき</summary>
+                  <p>配信ホストで姿勢を購読できるように設定してください。同じトピックと型で複数の配信元があると、姿勢が混在します。</p>
+                  <p>画像を受け取ってから姿勢の配信を始めるSLAMでは、型を手動で選択してください。</p>
+                </details>
+              </div>
+              <label class="toggle-row"><span>SLAMの遅延・鮮度を計測</span><input type="checkbox" id="timing-enabled" role="switch" aria-controls="timing-parameters timing-tail-setting pose-guidance" aria-describedby="timing-help"><span class="switch-track" aria-hidden="true"></span></label>
+              <p class="help-text" id="timing-help">画像配信から姿勢が戻るまでの遅延（E2E）と、受信済みの最新姿勢の古さ（AoI）を測ります。別ホストで推定する場合、E2Eには往復の通信時間も含みます。</p>
+              <div class="setting-grid" id="timing-parameters" hidden>
+                <label class="setting-field" for="timing-period-ms">AoIの集計周期<span class="input-with-unit"><input id="timing-period-ms" type="number" min="1" max="1000" step="1" value="50" required><span>ms</span></span></label>
+                <label class="setting-field" for="timing-threshold-ms">AoIのしきい値<span class="input-with-unit"><input id="timing-threshold-ms" type="number" min="1" max="60000" step="1" value="200" required><span>ms</span></span></label>
+              </div>
+              <label class="setting-field" id="timing-tail-setting" for="timing-tail-ms" hidden>配信終了後に姿勢を待つ時間<span class="input-with-unit"><input id="timing-tail-ms" type="number" min="0" max="30000" step="1" value="2000" required><span>ms</span></span></label>
             </div>
 
             <section class="mode-settings experiment-settings" id="mode-settings" aria-label="モード別の実験条件" hidden>
@@ -150,41 +196,85 @@
                 <p class="help-text" id="gop-help">Iフレーム1枚 + Pフレーム19枚。Bフレームは使用しません。</p>
                 <div class="gop-presets" aria-label="Iフレーム間隔の候補"><button type="button" data-gop="1">全I（1）</button><button type="button" data-gop="10">10</button><button type="button" data-gop="20">20</button><button type="button" data-gop="60">60</button></div>
                 <p class="help-text">シーン切替によるIフレームの自動挿入を無効にし、I/P構成を比較します。</p>
+                <label class="setting-field" for="h264-keyframe-mode">キーフレームの配置
+                  <select id="h264-keyframe-mode" aria-describedby="keyframe-mode-help">
+                    <option value="aligned">同時</option>
+                    <option value="staggered">均等に分散</option>
+                  </select>
+                </label>
+                <p class="help-text" id="keyframe-mode-help"></p>
+                <div class="keyframe-preview" id="keyframe-preview" hidden>
+                  <p>カメラ別のIフレーム番号（先頭は0）</p>
+                  <dl id="keyframe-positions"></dl>
+                  <p id="keyframe-overlap" hidden>GOPがカメラ数より小さいため、一部のカメラでIフレームが重なります。</p>
+                  <p>フレームレートの違いや入力の欠落により、実際の時間間隔は変わります。</p>
+                </div>
                 <label class="setting-field" for="h264-preset">エンコード速度<select id="h264-preset"><option value="ultrafast">ultrafast</option><option value="superfast">superfast</option><option value="veryfast" selected>veryfast</option><option value="faster">faster</option><option value="fast">fast</option><option value="medium">medium</option><option value="slow">slow</option><option value="slower">slower</option><option value="veryslow">veryslow</option></select><span class="help-text">遅い設定ほど処理負荷が増えます。低遅延設定・先読みなしで動作します。</span></label>
                 <label class="setting-field" for="h264-bandwidth">送信帯域の上限（全カメラ合計）
                   <span class="input-with-unit"><input id="h264-bandwidth" type="number" min="0" max="1000000" step="1" value="0" aria-describedby="bandwidth-help" required><span>kbps</span></span>
                 </label>
-                <p class="help-text" id="bandwidth-help">0で制限なし。圧縮後のデータ量に応じて送信を遅らせ、全カメラが1本の回線を使う状況を再現します。</p>
+                <p class="help-text" id="bandwidth-help">0で制限なし。H.264のデータ量に応じて配信側で送出を遅らせます。別ホストでは、さらに実回線の遅延が加わります。</p>
                 <label class="setting-field" id="h264-buffer-field" for="h264-buffer-mb" hidden>送信バッファ上限（全カメラ合計）
                   <span class="input-with-unit"><input id="h264-buffer-mb" type="number" min="16" max="4096" step="1" value="256" required><span>MiB</span></span>
                   <span class="help-text">バッファ上限または30秒分の送信待ちを超える新着パケットを破棄します。</span>
                 </label>
-                <label class="setting-field" for="h264-decoder">デコードする場所<select id="h264-decoder"><option value="local">配信ホスト — この画面で画像を確認</option><option value="external">別ホスト — SLAM側で受信</option></select></label>
-                <p class="help-text" id="external-decoder-note" hidden>受信コマンドを先に起動してください。受信ノードと接続できてから配信を開始します。この画面では圧縮配信の統計を確認し、raw画像のプレビューは表示しません。</p>
+                <label class="setting-field" for="h264-decoder">デコードする場所<select id="h264-decoder"><option value="local">配信ホスト — この画面で画像を確認</option><option value="external">外部デコーダー — SLAM側で受信</option></select></label>
+                <p class="help-text" id="external-decoder-note" hidden>配信開始前に、受信側でカメラごとのコマンドを別々の端末で起動してください。別ホストを使う場合は双方で <code>ROS_LOCALHOST_ONLY=0</code> に設定し、<code>ROS_DOMAIN_ID</code> を合わせます。探索できない場合は <code>ROS_STATIC_PEERS</code> に相手のIPを指定できます。姿勢の計測には配信ホストへ姿勢を返してください。</p>
                 <button class="secondary-button receiver-button" id="prepare-receiver" type="button" hidden>受信コマンドを表示</button>
-                <details id="receiver-instructions" class="receiver-instructions" hidden><summary>別ホストでの受信方法</summary><pre id="receiver-command"></pre></details>
+                <details id="receiver-instructions" class="receiver-instructions" hidden><summary>外部デコーダーの起動方法</summary><pre id="receiver-command"></pre></details>
               </div>
             </section>
+            <section class="dds-settings experiment-settings" aria-labelledby="dds-heading">
+              <h4 id="dds-heading">Fast DDS の共有メモリ（SHM）</h4>
+              <p class="help-text" id="shm-help">共有メモリは同じホスト内の通信に使われます。画像を送るプロセスごとにセグメント容量を指定します。</p>
+              <label class="setting-field" for="dds-player-shm">rosbag 再生側
+                <select id="dds-player-shm" aria-describedby="shm-help"></select>
+              </label>
+              <label class="setting-field" id="dds-output-field" for="dds-output-shm" hidden>
+                <span id="dds-output-label">中継側</span>
+                <select id="dds-output-shm" aria-describedby="dds-output-help"></select>
+              </label>
+              <p class="help-text" id="dds-output-help" hidden></p>
+              <label class="toggle-row">
+                <span>DDS統計を収集</span>
+                <input type="checkbox" id="dds-statistics" role="switch" aria-controls="dds-warning" aria-describedby="dds-warning">
+                <span class="switch-track" aria-hidden="true"></span>
+              </label>
+              <div class="help-text" id="dds-warning" hidden>
+                <strong>受信枚数・受信率の計測にはSLAM側の設定が必要です。</strong>
+                SLAM側でFast DDSの統計発行を有効にしてください。通知の欠落や計測の負荷が結果に影響する場合があります。
+                <details>
+                  <summary>SLAM側の設定例</summary>
+                  <a href="/dds-history.xml" download>統計通知用のXMLを保存</a>し、保存先で以下を実行してからSLAMを起動します。
+                  <code>export FASTRTPS_DEFAULT_PROFILES_FILE="$PWD/dds-history.xml"<br>export FASTDDS_STATISTICS=HISTORY_LATENCY_TOPIC</code>
+                  既存のXMLを使う場合は、設定例の publisher 要素を統合してください。収集をOFFにしてもSLAM側の統計発行は継続します。
+                </details>
+              </div>
+            </section>
+            <label class="toggle-row clock-setting"><span>/clock を配信</span><input type="checkbox" id="publish-clock" role="switch" aria-describedby="clock-help"><span class="switch-track" aria-hidden="true"></span></label>
+            <p class="clock-note help-text" id="clock-help">受信側で <code>use_sim_time</code> が有効な場合に使う記録時刻を配信します。先頭の画像を繰り返す場合は、再送分だけ画像と <code>/clock</code> の時刻をずらします。</p>
           </section>
         </aside>
 
         <section class="monitor-column" aria-labelledby="monitor-heading">
           <div class="monitor-metrics panel">
             <div><span>camera topic数</span><strong id="stream-count">0</strong></div>
-            <div><span>配信済み画像</span><strong id="received-count">0<span>枚</span></strong></div>
+            <div><span>プレビュー受信</span><strong id="received-count">0<span>枚</span></strong></div>
             <div><span>再生速度</span><strong id="current-rate">1.0<span>×</span></strong></div>
           </div>
           <div class="panel preview-panel">
             <div class="panel-heading monitor-heading"><h3 id="monitor-heading">Preview</h3><span id="playback-state" class="state-badge" role="status">status:待機中</span></div>
+            <div class="pose-status" id="pose-status" hidden></div>
             <div class="preview-grid" id="previews"><div class="preview-empty"><div class="empty-camera" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="7" y="11" width="34" height="27" rx="5"/><circle cx="24" cy="24.5" r="7.5"/><path d="M16 11l3-5h10l3 5"/></svg></div><h4>配信する画像を選択</h4><p>rosbag を選び、配信を開始すると<br>ここに画像が表示されます。</p></div></div>
           </div>
+          <section class="panel" id="dds-live" aria-label="DDS統計の受信結果" hidden></section>
           <details class="panel log-panel" id="log-panel"><summary><span>再生ログ</span><span id="log-count" class="small-tag">0 LINES</span></summary><pre id="logs" tabindex="0" aria-label="rosbag2 再生ログ">ログはまだありません。</pre></details>
         </section>
       </div>
       </main>
       <main id="evaluation-view" hidden>
         <div class="page-heading">
-          <div><h2>SLAM評価</h2><p>基準軌跡と推定軌跡を比較し、保存した実験結果を確認できます。</p></div>
+          <div><h2>SLAM評価</h2><p>XY平面の位置と方位（Yaw）を比較します。ホストはbenchmarkを実行しているマシンです。</p></div>
           <span class="environment-tag">TUM / XY + YAW</span>
         </div>
         <div class="evaluation-layout">
@@ -218,6 +308,7 @@
                 </div>
                 <div class="file-list" id="estimate-list"></div>
                 <p class="preview-error" id="estimate-file-error" role="alert" hidden></p>
+                <p class="help-text">ホストで「評価を自動保存」と表示された軌跡は、GTや条件を変えるたびに、その実験のフォルダーへATE・RPEを保存します。</p>
               </div>
               <div class="trajectory-picker" id="keyframe-picker" role="group" aria-labelledby="keyframe-title">
                 <div class="picker-title"><span id="keyframe-title">地図のキーフレーム</span><small>TUM</small></div>
@@ -261,6 +352,7 @@
                 <option value="first">先頭の位置・方位を合わせる</option>
                 <option value="se2">全対応点で最適化（SE(2)）</option>
               </select></div>
+              <p class="help-text">GTと同じ対象点・単位（m）で、XYが水平面になる軌跡を使います。カメラの光学座標や縮尺は事前に変換し、原点や方位が異なる場合は座標合わせを選んでください。</p>
               <label class="field-label" for="rpe-mode">RPEの基準</label>
               <div class="select-wrap"><select id="rpe-mode">
                 <option value="time">時間（±50 ms）</option>
@@ -340,6 +432,18 @@
                 <h3 id="run-heading">実験結果</h3>
               </div>
               <p class="metrics-caption" id="run-description"></p>
+              <div class="pose-status" id="run-pose-status" hidden></div>
+              <section id="run-evaluations" aria-labelledby="saved-evaluations-heading" hidden>
+                <h4 id="saved-evaluations-heading">保存済みの軌跡評価</h4>
+                <p class="metrics-caption">XY平面の位置・移動とヨー角のRMSEを表示します。RPEの対象区間がない場合は「—」です。</p>
+                <div class="metrics-scroll" tabindex="0">
+                  <table class="run-table" aria-labelledby="saved-evaluations-heading">
+                    <thead><tr><th>基準軌跡（GT）</th><th>座標合わせ</th><th>最大欠測</th><th>RPE間隔</th><th>ATE (m)</th><th>方位 (°)</th><th>RPE (m)</th><th>回転 (°)</th><th>対応数</th></tr></thead>
+                    <tbody id="saved-evaluation-rows"></tbody>
+                  </table>
+                </div>
+              </section>
+              <section id="dds-metrics" aria-label="Fast DDSの設定と受信結果" hidden></section>
               <section id="timing-metrics" aria-labelledby="timing-heading" hidden>
                 <h4 id="timing-heading">SLAMの遅延・鮮度</h4>
                 <p id="timing-source" class="metrics-caption"></p>

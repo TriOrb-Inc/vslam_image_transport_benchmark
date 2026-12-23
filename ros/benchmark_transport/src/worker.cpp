@@ -72,10 +72,14 @@ void Worker::published(double duration_ms) {
 }
 
 void Worker::record_frame(int64_t stamp_ns, size_t bytes, Json keyframe, Json requested_ms,
-                          double duration_ms, Json pts) {
+                          double duration_ms, Json pts, int64_t publish_start_ns, int64_t publish_end_ns) {
   Json row = {{"stamp_ns", std::to_string(stamp_ns)}, {"output_bytes", bytes},
               {"keyframe", keyframe}, {"requested_ms", requested_ms}, {"duration_ms", duration_ms}};
   if (!pts.is_null()) row["pts"] = pts;
+  if (publish_start_ns) {
+    row["publish_start_ns"] = std::to_string(publish_start_ns);
+    row["publish_end_ns"] = std::to_string(publish_end_ns);
+  }
   write_record(row);
 }
 

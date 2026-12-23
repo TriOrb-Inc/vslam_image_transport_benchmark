@@ -1,11 +1,25 @@
 #include "worker.hpp"
 #include <algorithm>
+#include <stdexcept>
 
 namespace benchmark_transport {
+namespace {
+// Match the clock used by DDS source timestamps. Durations still use steady_clock.
+int64_t epoch_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+}
+}
+
 DelayWorker::DelayWorker(const Json & config)
     : Worker(config), random_(config.at("seed").get<uint32_t>()),
       jitter_(-config.at("jitter_ms").get<double>(), config.at("jitter_ms").get<double>()),
-      common_jitter_(config.value("jitter_mode", "independent") == "common") {
+      common_jitter_(config.value("jitter_mode", "independent") == "common"),
+      immediate_(config.value("dispatch_mode", "timer") == "immediate") {
+  if (immediate_ && (config.at("delay_ms") != 0 || config.at("jitter_ms") != 0)) {
+    throw std::invalid_argument("Immediate relay requires zero delay and jitter");
+  }
+  stats_["dispatch_mode"] = immediate_ ? "immediate" : "timer";
   // The application queue holds the deliberate delay; DDS only absorbs callback scheduling.
   pub_ = create_publisher<Image>(config.at("output_topic"), rclcpp::QoS(5).reliable());
   sub_ = create_subscription<Image>(config.at("input_topic"), rclcpp::QoS(5).reliable(),
@@ -42,6 +56,8 @@ void DelayWorker::receive(Image::SharedPtr image) {
   stats_["peak_buffer_bytes"] = std::max(stats_["peak_buffer_bytes"].get<size_t>(), bytes_);
   stats_["queued_frames"] = queue_.size();
   stats_["buffer_bytes"] = bytes_;
+  // Keep the same queue, publication and instrumentation in both modes.
+  if (immediate_) service();
 }
 
 void DelayWorker::service() {
@@ -51,12 +67,15 @@ void DelayWorker::service() {
     bytes_ -= entry.image->data.size();
     stats_["output_bytes"] = stats_["output_bytes"].get<uint64_t>() + entry.image->data.size();
     // The message and its original header remain unchanged.
+    const auto publish_start_ns = epoch_ns();
     pub_->publish(*entry.image);
+    const auto publish_end_ns = epoch_ns();
     const double duration = elapsed_ms(entry.arrival);
     published(duration);
     const auto & stamp = entry.image->header.stamp;
     record_frame(static_cast<int64_t>(stamp.sec) * 1000000000 + stamp.nanosec,
-                 entry.image->data.size(), nullptr, entry.requested_ms, duration);
+                 entry.image->data.size(), nullptr, entry.requested_ms, duration,
+                 nullptr, publish_start_ns, publish_end_ns);
   }
   stats_["queued_frames"] = queue_.size();
   stats_["buffer_bytes"] = bytes_;

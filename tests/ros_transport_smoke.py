@@ -103,6 +103,9 @@ def run_case(root, bag, mode, delay, h264):
             assert sender["duration_mean_ms"] >= delay["delay_ms"] - delay["jitter_ms"]
             assert sender["duration_max_ms"] < delay["delay_ms"] + delay["jitter_ms"] + 100
             assert sender["buffer_bytes"] == 0 and sender["queued_frames"] == 0
+            frames = session.frame_records()
+            assert len(frames) == FRAME_COUNT
+            assert all(0 < int(f["publish_start_ns"]) <= int(f["publish_end_ns"]) for f in frames)
         else:
             assert len(observer.packets) == FRAME_COUNT
             expected = list(range(0, FRAME_COUNT, h264["gop_size"]))
@@ -174,6 +177,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="transport-smoke-") as temp:
         root = Path(temp)
         bag = create_bag(root / "bag")
+        run_case(root / "immediate", bag, "delay", {**DELAY, "delay_ms": 0, "dispatch_mode": "immediate"}, H264)
         run_case(root / "delay", bag, "delay", DELAY, H264)
         run_case(root / "delay_tail", bag, "delay", {**DELAY, "delay_ms": 1000}, H264)
         run_case(root / "delay_jitter", bag, "delay", {**DELAY, "jitter_ms": 80}, H264)

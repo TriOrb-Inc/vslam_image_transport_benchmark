@@ -12,7 +12,6 @@
 #include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
-#include <ffmpeg_encoder_decoder/encoder.hpp>
 #include <ffmpeg_encoder_decoder/decoder.hpp>
 #include <ffmpeg_image_transport_msgs/msg/ffmpeg_packet.hpp>
 
@@ -42,7 +41,8 @@ class Worker : public rclcpp::Node {
   void received(size_t bytes);
   void published(double duration_ms);
   void record_frame(int64_t stamp_ns, size_t bytes, Json keyframe, Json requested_ms,
-                    double duration_ms, Json pts = nullptr);
+                    double duration_ms, Json pts = nullptr,
+                    int64_t publish_start_ns = 0, int64_t publish_end_ns = 0);
   void write_record(const Json & row);
   void packet_connection(const rclcpp::Publisher<Packet>::SharedPtr & pub, Json & stats);
   void snapshot();
@@ -87,6 +87,7 @@ class DelayWorker : public Worker {
   std::mt19937 random_;
   std::uniform_real_distribution<double> jitter_;
   bool common_jitter_;
+  bool immediate_;
   size_t bytes_{0};
   rclcpp::Publisher<Image>::SharedPtr pub_;
   rclcpp::Subscription<Image>::SharedPtr sub_;
@@ -126,19 +127,15 @@ class BandwidthWorker : public Worker {
 class EncoderWorker : public Worker {
  public:
   explicit EncoderWorker(const Json & config);
+  ~EncoderWorker() override;
  protected:
   void flush() override;
   void update_status() override;
   size_t subscribers() const override { return pub_->get_subscription_count(); }
  private:
   void receive(Image::SharedPtr image);
-  void packet(const std::string & frame_id, const rclcpp::Time & stamp,
-              const std::string & encoding, uint32_t width, uint32_t height,
-              uint64_t pts, uint8_t flags, uint8_t * data, size_t size);
-  ffmpeg_encoder_decoder::Encoder encoder_;
-  Clock::time_point encode_started_;
-  uint32_t width_{0}, height_{0};
-  std::string encoding_;
+  struct Encoder;
+  std::unique_ptr<Encoder> encoder_;
   rclcpp::Publisher<Packet>::SharedPtr pub_;
   rclcpp::Subscription<Image>::SharedPtr sub_;
 };

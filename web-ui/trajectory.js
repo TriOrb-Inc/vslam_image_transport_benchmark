@@ -35,11 +35,11 @@ export function parseTum(text, { keyframes = false } = {}) {
   return poses;
 }
 
-export async function evaluate(groundTruth, estimate, settings, signal) {
+export async function evaluate(groundTruth, estimate, settings, signal, link) {
   const response = await fetch("/api/evaluate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ groundTruth, estimate, settings }),
+    body: JSON.stringify({ groundTruth, estimate, settings, ...link }),
     signal,
   });
   if (!response.ok) {

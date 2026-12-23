@@ -74,10 +74,13 @@ class ApiFixture:
         elif path == "/api/status":
             result = {**self.current, "host_ip": HOST_IP}
         elif path == "/api/play":
+            preview = body["mode"] != "h264" or body["h264"]["decoder"] != "external"
             self.current = {
                 **body, "state": "playing", "run_id": "browser-validation",
+                "preview_enabled": preview,
                 "streams": [{**item, "width": None, "height": None, "encoding": None,
-                             "received_frames": 0, "preview_available": False, "frame_id": "camera_frame"}
+                             "received_frames": 0 if preview else None,
+                             "preview_available": False, "frame_id": "camera_frame"}
                             for item in body["mappings"]],
                 "logs": ["Browser API fixture: no ROS process was started."],
                 "transport": {"streams": []}, "error": None,
@@ -184,9 +187,19 @@ def run_checks(page, fixture, output):
         expect(rate_range).to_have_text("0.1〜4.0倍")
         expect(playback.locator("#rate-help")).to_have_count(0)
         assert_one_line(rate_row)
-        expect(playback.locator("#publish-clock")).to_be_visible()
+        expect(playback.locator(".rate-row + .initial-pose-settings #initial-pose-mode")).to_be_visible()
+        expect(playback.locator(".clock-setting #publish-clock")).to_be_visible()
+        expect(playback.locator(".clock-setting + #clock-help:last-child")).to_be_visible()
+        expect(playback.locator(".timing-settings #save-poses")).to_be_visible()
         expect(playback.locator(".timing-settings #timing-enabled")).to_be_visible()
-        rows = (".rate-row", ".toggle-row:has(#publish-clock)", ".clock-note", ".timing-settings")
+        expect(page.locator("#dds-player-shm")).to_be_visible()
+        expect(page.locator("#dds-output-shm")).to_be_visible(visible=mode != "raw")
+        assert_above(".dds-settings", ".clock-setting")
+        expect(playback.locator(".timing-settings")).not_to_contain_text("姿勢の受信")
+        assert_same_css(".clock-setting", (
+            ".toggle-row:has(#save-poses)", ".toggle-row:has(#timing-enabled)",
+        ), "border-top", "padding-top", "margin-top")
+        rows = (".rate-row", ".initial-pose-settings", ".timing-settings", ".clock-setting", ".clock-note")
         for upper, lower in zip(rows, rows[1:]):
             assert_above(upper, lower)
         settings = playback.locator(":scope > .timing-settings + section.mode-settings")
@@ -199,6 +212,7 @@ def run_checks(page, fixture, output):
         expect(settings.locator("#quality-mode")).to_be_visible(visible=mode == "h264")
         if mode != "raw":
             assert_above(".timing-settings", ".mode-settings")
+            assert_above(".mode-settings", ".clock-setting")
             title = "遅延配信の条件" if mode == "delay" else "H.264配信の条件"
             expect(settings.get_by_role("heading")).to_have_text(title)
 
@@ -209,7 +223,8 @@ def run_checks(page, fixture, output):
             "#files-heading", "#evaluation-settings", "#run-heading", "#scores-heading", "#plot-heading",
         ), "font-size", "font-weight")
         assert_same_css(".rate-row label", (
-            ".toggle-row:has(#publish-clock) > span:first-child", ".timing-settings .toggle-row > span:first-child",
+            ".toggle-row:has(#publish-clock) > span:first-child", ".toggle-row:has(#timing-enabled) > span:first-child",
+            ".toggle-row:has(#save-poses) > span:first-child", "label[for=initial-pose-mode]",
         ), "font-size", "font-weight", "color")
         assert_same_css("#clock-help", ("#timing-help",), "font-size", "color")
         expect(page.locator(".monitor-heading .eyebrow")).to_have_count(0)
@@ -223,7 +238,7 @@ def run_checks(page, fixture, output):
         assert_above(".monitor-metrics", ".monitor-heading")
         assert_above(".monitor-heading", "#previews")
         expect(page.locator(".monitor-metrics > div > span")).to_have_text(
-            ["camera topic数", "配信済み画像", "再生速度"]
+            ["camera topic数", "プレビュー受信", "再生速度"]
         )
         expect(page.locator("#stream-count")).to_have_text("2")
         expect(page.locator("#current-rate")).to_be_visible()
@@ -240,7 +255,11 @@ def run_checks(page, fixture, output):
         expect(page.locator("#previews")).not_to_contain_text("camera_frame")
         for row in page.locator(".preview-info").all():
             expect(row.locator(".preview-details")).to_have_css("border-top-width", "0px")
-            expect(row.locator(".preview-details")).to_contain_text("frames")
+            counter = row.locator(".preview-details > span").last
+            if page.locator("#h264-decoder").is_visible() and page.locator("#h264-decoder").input_value() == "external":
+                expect(counter).to_have_text("—")
+            else:
+                expect(counter).to_contain_text("frames")
             assert_one_line(row)
 
     def check_empty_targets():
@@ -320,6 +339,15 @@ def run_checks(page, fixture, output):
     target.fill(CUSTOM_TARGET)
     summary.click()
     page.locator("#delay-ms").fill("125")
+    expect(page.locator("#dds-warning")).to_be_hidden()
+    page.locator("#dds-statistics").check()
+    expect(page.locator("#dds-warning")).to_contain_text("SLAM側の設定が必要")
+    page.locator("#dds-warning summary").click()
+    expect(page.locator("#dds-warning code")).to_contain_text("HISTORY_LATENCY_TOPIC")
+    expect(page.locator("#dds-warning a")).to_have_attribute("download", "")
+    page.locator("#dds-player-shm").select_option("512")
+    page.locator("#dds-output-shm").select_option("16384")
+    page.locator(".dds-settings").screenshot(path=str(output / "dds-settings.png"))
     page.locator("#jitter-ms").fill("20")
     page.locator("#per-topic-delays input").first.fill("50")
     page.locator("#playback-rate").fill("0.5")
@@ -330,6 +358,8 @@ def run_checks(page, fixture, output):
     page.locator("#tab-delay").press("End")
     check_mode("h264")
     expect(page.locator("#tab-h264")).to_be_focused()
+    expect(page.locator("#dds-statistics")).not_to_be_checked()
+    expect(page.locator("#dds-output-shm")).to_have_value("0")
     expect(page.locator("#playback-rate")).to_have_value("1")
     expect(page.locator("#publish-clock")).not_to_be_checked()
     page.locator("#h264-crf").fill("23.5")
@@ -349,7 +379,8 @@ def run_checks(page, fixture, output):
     check_mode("raw")
     expect(page.locator("#tab-raw")).to_be_focused()
     expect(page.locator("#timing-enabled")).to_be_checked()
-    expect(page.locator("#timing-fields")).to_be_visible()
+    expect(page.locator("#timing-fields")).to_be_hidden()
+    expect(page.locator("#timing-parameters")).to_be_visible()
     page.locator("#tab-delay").click()
     expect(page.locator("#delay-ms")).to_have_value("125")
     expect(page.locator("#jitter-ms")).to_have_value("20")
@@ -357,6 +388,9 @@ def run_checks(page, fixture, output):
     expect(page.locator("#playback-rate")).to_have_value("0.5")
     page.reload()
     expect(page.locator("#tab-delay")).to_have_attribute("aria-selected", "true")
+    expect(page.locator("#dds-player-shm")).to_have_value("512")
+    expect(page.locator("#dds-output-shm")).to_have_value("16384")
+    expect(page.locator("#dds-statistics")).to_be_checked()
     expect(page.locator("#delay-ms")).to_have_value("125")
     expect(page.locator("#publish-clock")).to_be_checked()
     expect(page.locator("#play")).to_be_enabled()
@@ -370,6 +404,9 @@ def run_checks(page, fixture, output):
     expect(page.locator("#playback-state")).to_have_text("status:配信中")
     submitted = fixture.play_requests()[-1]
     assert submitted["mode"] == "delay", submitted
+    assert submitted["dds"] == {"player_shm_kib": 512, "output_shm_kib": 16384, "statistics": True}
+    expect(page.locator("#dds-output-shm")).to_be_disabled()
+    expect(page.locator("#dds-statistics")).to_be_disabled()
     assert submitted["publish_clock"] and not submitted["timing"]["enabled"]
     assert submitted["mappings"] == [{"source": SOURCE, "target": CUSTOM_TARGET}, default_mappings[1]]
     expect(details).to_contain_text(recorded_formats)
@@ -382,8 +419,15 @@ def run_checks(page, fixture, output):
 
     fixture.current["streams"][0].update(width=1600, height=1300, encoding="mono8", received_frames=62)
     fixture.current["streams"][1]["preview_error"] = "表示用画像を作成できません"
+    fixture.current["dds_history"] = {
+        "state": "measuring",
+        "streams": [{**row, "received_frames": 57, "expected_frames": 62} for row in submitted["mappings"]],
+        "total": {"received_frames": 114, "expected_frames": 124},
+    }
     fixture.current["state"] = "draining"
     expect(page.locator("#playback-state")).to_have_text("status:残りの画像を送出中", timeout=5000)
+    expect(page.locator("#dds-live")).to_contain_text("114")
+    expect(page.locator("#received-count")).to_have_text("62枚")
     expect(target).to_have_value(CUSTOM_TARGET)
     expect(page.locator("#target-1")).to_have_value("")
     info = page.locator(".preview-info").first
@@ -414,11 +458,18 @@ def run_checks(page, fixture, output):
     assert len(fixture.play_requests()) == request_count, "Invalid GOP started a run"
     page.locator('[data-gop="1"]').click()
     page.locator("#h264-decoder").select_option("external")
+    expect(page.locator("#external-decoder-note")).to_contain_text("ROS_LOCALHOST_ONLY=0")
+    expect(page.locator("#external-decoder-note")).to_contain_text("ROS_DOMAIN_ID")
+    expect(page.locator("#received-count")).to_have_text("—")
+    expect(page.locator(".preview-state")).to_have_text(["プレビュー対象外"] * 2)
+    page.locator("#dds-output-shm").select_option("8192")
+    expect(page.locator("#dds-output-help")).to_contain_text("受信コマンド")
     page.locator("#prepare-receiver").click()
     expect(page.locator(".mode-settings #receiver-instructions")).to_be_visible()
     expect(page.locator("#receiver-command")).to_contain_text("ros2 run")
     receiver, = [item["body"] for item in fixture.requests if item["path"] == "/api/receiver-config"]
     assert receiver["mappings"] == default_mappings
+    assert receiver["dds"]["output_shm_kib"] == 8192
     page.locator("#play").click()
     expect(page.locator("#playback-state")).to_have_text("status:配信中")
     submitted = fixture.play_requests()[-1]
@@ -428,8 +479,19 @@ def run_checks(page, fixture, output):
     assert submitted["h264"]["bitrate_kbps"] == 4000, submitted
     assert submitted["h264"]["gop_size"] == 1, submitted
     assert submitted["h264"]["decoder"] == "external", submitted
+    expect(page.locator("#received-count")).to_have_text("—")
+    expect(page.locator(".preview-details > span:last-child")).to_have_text(["—", "—"])
     fixture.finish("finished")
     expect(page.locator("#playback-state")).to_have_text("status:再生完了")
+    # 旧結果に保存された0枚も、プレビュー未計測として扱う。
+    fixture.current.pop("preview_enabled")
+    for stream in fixture.current["streams"]:
+        stream["received_frames"] = 0
+    with page.expect_response("**/api/status"):
+        page.locator("#h264-decoder").select_option("local")
+    expect(page.locator("#received-count")).to_have_text("0枚")
+    page.locator("#h264-decoder").select_option("external")
+    expect(page.locator("#received-count")).to_have_text("—")
 
     page.locator("#bag-select").select_option("demo/compressed.db3")
     expect(page.locator("#bag-path")).to_have_text("assets/demo/compressed.db3")
@@ -454,6 +516,13 @@ def run_checks(page, fixture, output):
     run_file.set_input_files({"name": "bad.json", "mimeType": "application/json", "buffer": b"{"})
     expect(page.locator("#run-file-error")).to_be_visible()
     expect(page.locator("#run-results")).to_be_hidden()
+    # The remote decoder can count across runs. Do not call an excess input count zero loss.
+    fixture.current["frame_counts"] = [{
+        **default_mappings[0], "expected_frames": 62, "stages": [
+            {"key": "sender", "label": "エンコード", "published": 62},
+            {"key": "receiver", "label": "外部デコード", "received": 64, "missing": 0},
+        ],
+    }]
     run_file.set_input_files({
         "name": filename, "mimeType": "application/json",
         "buffer": json.dumps({"schema_version": 1, "run": fixture.current}).encode(),
@@ -463,6 +532,10 @@ def run_checks(page, fixture, output):
     expect(page.locator("#evaluation-view #run-results")).to_be_visible()
     expect(page.locator("#run-heading")).to_have_text("実験結果")
     expect(page.locator("#run-description")).to_contain_text("experiment.db3 · H.264")
+    expect(page.locator("#run-description")).to_contain_text("外部デコーダー")
+    expect(page.locator("#run-description")).to_contain_text("帯域制限なし")
+    expect(page.locator("#frame-rows")).to_contain_text("入力が前段の送出数を超過")
+    expect(page.locator("#frame-rows tr:last-child td:last-child")).to_have_text("—")
     assert_above(".plot-panel", "#run-results")
     # 同名・同じ run_id でもクライアントから読み込んだファイルは診断取込の対象外。
     expect(page.locator("#counter-file")).to_be_disabled()
@@ -488,16 +561,17 @@ def run_checks(page, fixture, output):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Mobile page overflows horizontally"
 
 
+def tum(name, shift=0, drift=0, epoch=1700000000):
+    rows = [
+        f"{epoch}.{i * 50000000 + 1:09d} {i / 10 + shift} {drift * i} 0 0 0 0 1"
+        for i in range(15)
+    ]
+    return {"name": name, "mimeType": "text/plain", "buffer": "\n".join(rows).encode()}
+
+
 def check_evaluation(page, fixture, output):
     """実データに依存せず、ファイルの選択から比較結果の保存まで確認する。"""
     from playwright.sync_api import expect
-
-    def tum(name, shift=0, drift=0, epoch=1700000000):
-        rows = [
-            f"{epoch}.{i * 50000000 + 1:09d} {i / 10 + shift} {drift * i} 0 0 0 0 1"
-            for i in range(15)
-        ]
-        return {"name": name, "mimeType": "text/plain", "buffer": "\n".join(rows).encode()}
 
     offset = len(fixture.requests)
     page.locator("#nav-evaluation").click()
@@ -677,6 +751,81 @@ def check_evaluation(page, fixture, output):
     assert all(set(body) == {"groundTruth", "estimate", "settings"} for body in fixture.evaluations())
 
 
+def check_evaluation_storage(page, fixture, output):
+    """ホストの新旧の試行と、実験IDを持たない推定軌跡を同じ画面で評価する。"""
+    from benchmark.run_results import save_run
+    from playwright.sync_api import expect
+
+    page.locator("#clear-files").click()
+    host = output / "host"
+    current, legacy = "1" * 32, "2" * 32
+    estimates = {current: f"runs/{current}/trajectory.txt", legacy: f"poses/{legacy}/trajectory.txt"}
+    reports = {current: f"{current}/benchmark-{current}.json", legacy: f"benchmark-{legacy}.json"}
+    for i, (rid, name) in enumerate(estimates.items()):
+        path = host / "result" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(tum(path.name, shift=i)["buffer"])
+        save_run(host / "result/runs" / reports[rid], {
+            "state": "finished", "run_id": rid, "mode": "raw", "bag_id": "test.db3", "rate": 1,
+            "logs": [], "streams": [], "pose_log": {"trajectory_file": "result/" + name},
+        })
+
+    def history(rid):
+        return json.loads((host / "result/runs" / reports[rid]).read_text())["run"]["evaluations"]
+
+    # 選択中のJSONや同名のクライアント軌跡から実験IDを推測しない。
+    select_host_files(page, "run", reports[current])
+    saved_rows = page.locator("#saved-evaluation-rows tr")
+    expect(page.locator("#run-evaluations")).to_be_hidden()
+    page.locator("#gt-file").set_input_files(tum("reference.tum"))
+    select_host_files(page, "estimate", *estimates.values())
+    expect(page.locator("#score-body details.score-storage")).to_have_count(2)
+    expect(saved_rows).to_have_count(1)
+    expect(saved_rows).to_contain_text("reference.tum")
+    page.locator("#estimate-files").set_input_files(tum("trajectory.txt"))
+    expect(page.locator("#score-body tr")).to_have_count(3)
+    requests = fixture.evaluations()[-3:]
+    assert {req["run_id"] for req in requests[:2]} == set(estimates)
+    assert "run_id" not in requests[-1]
+    for i, rid in enumerate(estimates):
+        [saved] = history(rid)
+        assert saved["run_id"] == rid and saved["groundTruthName"] == "reference.tum"
+        assert abs(saved["summary"]["ate"]["rmse"] - i) < 1e-10
+        assert json.loads((host / saved["summary_file"]).read_text()) == saved
+        with (host / saved["points_file"]).open() as source:
+            rows = list(csv.DictReader(source))
+        assert len(rows) == 15 and all(row["run_id"] == rid for row in rows)
+
+    # 手動出力では比較用の連番と永続的な実験IDを区別する。
+    with page.expect_download() as downloaded:
+        page.locator("#export-scores").click()
+    report = json.loads(downloaded.value.path().read_text())
+    assert report["plane"] == "xy_yaw"
+    links = {str(item["id"]): item["run_id"] for item in report["results"]}
+    assert set(links.values()) == {current, legacy, None}
+    with page.expect_download() as downloaded:
+        page.locator("#export-points").click()
+    with downloaded.value.path().open() as source:
+        rows = list(csv.DictReader(source))
+    assert len(rows) == 45 and all((row["run_id"] or None) == links[row["id"]] for row in rows)
+
+    # 条件を変更しても古い評価を残す。選択後に差し替わった軌跡には保存しない。
+    (host / "result" / estimates[legacy]).write_bytes(tum("trajectory.txt", shift=3)["buffer"])
+    page.locator("#alignment").select_option("first")
+    expect(page.locator("#score-body tr")).to_have_count(3)
+    expect(page.locator("#evaluation-warnings")).to_contain_text("一致しません")
+    expect(page.locator("#score-body details.score-storage")).to_have_count(1)
+    assert [item["settings"]["alignment"] for item in history(current)] == ["none", "first"]
+    assert len(history(legacy)) == 1
+    page.locator("#clear-files").click()
+    select_host_files(page, "run", reports[current])
+    expect(saved_rows).to_have_count(2)
+    expect(saved_rows.last).to_contain_text("先頭姿勢")
+    select_host_files(page, "run", reports[legacy])
+    expect(saved_rows).to_have_count(1)
+    expect(saved_rows).to_contain_text("1.0000")
+
+
 def main():
     """一時HTTPサーバーを立て、検証結果と動画を保存する。"""
     import uvicorn
@@ -725,6 +874,7 @@ def main():
                 page.goto(f"http://127.0.0.1:{sock.getsockname()[1]}", wait_until="networkidle")
                 run_checks(page, fixture, output)
                 check_evaluation(page, fixture, output)
+                check_evaluation_storage(page, fixture, output)
                 assert not errors, errors
             except Exception:
                 page.screenshot(path=str(output / "failure.png"), full_page=True)

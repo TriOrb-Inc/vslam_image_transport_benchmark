@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import threading
 from contextlib import asynccontextmanager
 from ipaddress import ip_address
 from pathlib import Path
@@ -17,6 +18,8 @@ from .catalog import BagCatalog, CatalogError
 from .counts import CounterImport, slam_counts
 from .evaluation import EvaluationRequest, evaluate
 from .evaluation_files import EvaluationFiles
+from .evaluation_store import save_evaluation
+from .pose_topics import pose_topics
 from .ros_runtime import IMAGE_TYPE, RosRuntime
 from .run_results import export_payload
 from .settings import PlayRequest, TOPIC_NAME
@@ -51,6 +54,7 @@ def create_app(
     assets = assets_dir or Path(os.environ.get("ASSETS_DIR", ROOT / "assets"))
     catalog = BagCatalog(assets)
     files = EvaluationFiles(assets, result_dir)
+    report_lock = threading.Lock()  # Serialize evaluations and diagnostic edits to a finished report.
     player = runtime if runtime is not None else RosRuntime(result_dir / "runs")
 
     @asynccontextmanager
@@ -75,6 +79,14 @@ def create_app(
     @app.get("/api/status")
     def status(request: Request):
         return {**player.status(), "host_ip": _host_ip(request.scope.get("server"))}
+
+    @app.get("/api/pose-topics")
+    def published_poses():
+        try:
+            return {"topics": pose_topics(), "error": None}
+        except Exception as exc:
+            # Direct entry with an explicit type is still useful before ROS starts.
+            return {"topics": [], "error": f"姿勢トピックの候補を取得できません。{exc}"}
 
     @app.get("/api/evaluation-files/{kind}")
     def evaluation_files(kind: str):
@@ -102,11 +114,23 @@ def create_app(
 
     @app.post("/api/evaluate")
     def evaluate_trajectory(request: EvaluationRequest):
-        """TUM 文字列をメモリ上で比較し、対応点と集計を返す。時刻 t は整数 ns の文字列。"""
+        """Return points and summary. Only a verified host trajectory can update a run."""
         try:
-            return JSONResponse(evaluate(request), headers={"Cache-Control": "no-store"})
+            result = evaluate(request)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        if request.run_id:
+            try:
+                with report_lock:
+                    saved, history = save_evaluation(files, request, result)
+                    if isinstance(player, RosRuntime):
+                        player.remember_evaluations(request.run_id, history)
+                result["saved"] = saved
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                result["save_error"] = "実験ファイルを確認できないか、保存先に書き込めません。"
+            except ValueError as exc:
+                result["save_error"] = str(exc)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     def resolve_request(request: PlayRequest):
         """再生と受信設定出力で、同じtopic・型・遅延の検証を通す。"""
@@ -182,13 +206,14 @@ def create_app(
         if request.mode != "h264":
             raise HTTPException(400, "外部受信設定はH.264モードで使用してください。")
         from .transport import receiver_configuration
-        return receiver_configuration(mappings, request.h264.dict())
+        return receiver_configuration(mappings, request.h264.dict(), output_shm_kib=request.dds.output_shm_kib)
 
     @app.post("/api/run-counters")
     def import_counters(request: CounterImport):
         """Attach only explicitly reported subscriber/synchronizer counters to the selected run."""
         try:
-            return player.attach_counters(request.run_id, slam_counts(request))
+            with report_lock:
+                return player.attach_counters(request.run_id, slam_counts(request))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 

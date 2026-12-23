@@ -112,9 +112,9 @@ def test_effective_options(experiment_service):
 
 def test_counter_import_is_run_scoped_and_keeps_only_known_fields(tmp_path):
     player = RosRuntime(results_dir=tmp_path / "runs")
-    player._status.update(run_id="a", state="playing")
+    player._status.update(run_id="a" * 32, state="playing")
     with TestClient(create_app(tmp_path, player)) as client:
-        def send(data, run="a"):
+        def send(data, run="a" * 32):
             return client.post("/api/run-counters", json={"run_id": run, "counters": data})
 
         assert send({"synced_bundles": 1}).status_code == 400
@@ -160,3 +160,19 @@ def test_pose_discovery_timeout_and_connection():
     assert not monitor.wait_for_publisher(timeout=0)
     monitor._pose_subscription.get_publisher_count = lambda: 1
     assert monitor.wait_for_publisher(timeout=0)
+
+
+@pytest.mark.parametrize("bandwidth,sent", [(0, 10), (5000, 8)])
+@pytest.mark.parametrize("extra,missing", [(-1, 1), (0, 0), (1, None)])
+def test_external_decoder_counts_use_main_interval(bandwidth, sent, extra, missing):
+    run = dict(
+        state="finished", mode="h264", h264=dict(decoder="external", bandwidth_kbps=bandwidth),
+        streams=[dict(source=SOURCE, target=TARGET, expected_frames=10, received_frames=None)],
+        transport=dict(streams=[dict(source=SOURCE, sender=dict(published_frames=10),
+                                     bandwidth=dict(published_frames=8))]),
+        slam_counts=dict(external_receivers={TARGET: dict(received_frames=sent + extra)}),
+    )
+    stages = frame_counts(run)[0]["stages"]
+    assert stages[-1]["key"] == "receiver"
+    assert stages[-1]["received"] == sent + extra
+    assert stages[-1]["missing"] == missing

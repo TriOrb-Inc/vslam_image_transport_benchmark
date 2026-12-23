@@ -6,7 +6,12 @@
   <maintainer email="maintainers@example.invalid">Benchmark maintainers</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
+  <build_depend>pkg-config</build_depend>
+  <depend>libavcodec-dev</depend>
+  <depend>libavutil-dev</depend>
+  <depend>libswscale-dev</depend>
   <depend>rclcpp</depend>
+  <depend>fastrtps</depend>
   <depend>sensor_msgs</depend>
   <depend>ffmpeg_encoder_decoder</depend>
   <depend>ffmpeg_image_transport_msgs</depend>

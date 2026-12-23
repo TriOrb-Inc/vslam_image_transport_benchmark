@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- On the receiver, retain more than the last notification per reader/writer pair.
+     Merge this publisher into an existing profiles block if the SLAM uses its own XML. -->
+<dds xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <profiles>
+    <publisher profile_name="HISTORY_LATENCY_TOPIC">
+      <topic>
+        <historyQos><kind>KEEP_LAST</kind><depth>200</depth></historyQos>
+        <resourceLimitsQos>
+          <max_samples>32768</max_samples>
+          <max_instances>128</max_instances>
+          <max_samples_per_instance>256</max_samples_per_instance>
+        </resourceLimitsQos>
+      </topic>
+      <qos>
+        <reliability><kind>RELIABLE</kind></reliability>
+        <durability><kind>TRANSIENT_LOCAL</kind></durability>
+        <publishMode><kind>ASYNCHRONOUS</kind></publishMode>
+      </qos>
+    </publisher>
+  </profiles>
+</dds>

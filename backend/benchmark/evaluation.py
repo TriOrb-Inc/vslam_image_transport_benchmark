@@ -35,6 +35,8 @@ class EvaluationSettings(SettingsModel):
 class EvaluationRequest(SettingsModel):
     ground_truth: StrictStr = Field(alias="groundTruth")
     estimate: StrictStr
+    run_id: StrictStr | None = Field(None, regex=r"^[0-9a-f]{32}\Z")
+    ground_truth_name: StrictStr | None = Field(None, alias="groundTruthName", max_length=512)
     settings: EvaluationSettings = Field(default_factory=EvaluationSettings)
 
 

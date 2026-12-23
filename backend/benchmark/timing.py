@@ -7,6 +7,8 @@ import time
 
 import numpy as np
 
+from .pose_log import valid_pose
+
 
 MS = 1_000_000
 MAX_EVENTS = 250_000
@@ -147,9 +149,11 @@ class TimingTrace:
 class TimingMonitor:
     """Observe one pre-transport image topic and the returned estimate, independent of JPEG preview."""
 
-    def __init__(self, reference, settings, trace):
+    initial = pose_log = None
+
+    def __init__(self, reference, settings, trace, *, initial=None, pose_log=None, on_error=None):
         import rclpy
-        from geometry_msgs.msg import PoseStamped
+        from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
         from nav_msgs.msg import Odometry
         from rclpy.context import Context
         from rclpy.executors import SingleThreadedExecutor
@@ -158,6 +162,11 @@ class TimingMonitor:
         from sensor_msgs.msg import Image, CompressedImage
 
         self.trace = trace
+        self.initial = initial
+        self.pose_log = pose_log
+        self._on_error = on_error
+        self._type = settings["message_type"]
+        self._source = reference["source"]
         self._stop = threading.Event()
         self._context = Context()
         self._node = self._executor = self._thread = None
@@ -168,12 +177,15 @@ class TimingMonitor:
             self._executor.add_node(self._node)
             # The local bag player publishes reliable images. Losing a fragment of a
             # large frame here would also discard an otherwise valid pose match.
-            self._node.create_subscription(
-                Image if reference["type"] == "sensor_msgs/msg/Image" else CompressedImage,
-                reference["target"], self._image,
-                QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE))
+            if trace is not None or initial is None:
+                self._node.create_subscription(
+                    Image if reference["type"] == "sensor_msgs/msg/Image" else CompressedImage,
+                    reference["target"], self._image,
+                    QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE))
+            pose_type = {"pose": PoseStamped, "pose_covariance": PoseWithCovarianceStamped,
+                         "odometry": Odometry, "transform": TransformStamped}[self._type]
             self._pose_subscription = self._node.create_subscription(
-                PoseStamped if settings["message_type"] == "pose" else Odometry,
+                pose_type,
                 settings["topic"], self._pose,
                 QoSProfile(depth=100, reliability=ReliabilityPolicy.BEST_EFFORT))
             self._thread = threading.Thread(target=self._spin, name="ros-timing", daemon=True)
@@ -197,7 +209,11 @@ class TimingMonitor:
                 self._executor.spin_once(timeout_sec=0.05)
         except Exception as exc:
             if not self._stop.is_set():
-                self.trace.fail(f"計測用の購読が停止しました: {exc}")
+                message = f"計測用の購読が停止しました: {exc}"
+                if self.trace is not None:
+                    self.trace.fail(message)
+                if self._on_error is not None:
+                    self._on_error(message)
 
     @staticmethod
     def _stamp(msg):
@@ -212,10 +228,32 @@ class TimingMonitor:
         source = info.get("source_timestamp") if isinstance(info, dict) else getattr(info, "source_timestamp", None)
         age = wall - source if source else -1
         valid = 0 <= age <= 10_000_000_000
-        self.trace.image(self._stamp(msg), now - age if valid else now, not valid)
+        sent = now - age if valid else now
+        stamp = self._stamp(msg)
+        if self.initial is not None:
+            # The controlled publisher registers every stamp before publishing.
+            stamp = self.initial.main_stamp(stamp)
+        elif self.pose_log is not None:
+            self.pose_log.image(self._source, stamp, stamp, "main", sent_monotonic_ns=sent)
+        if self.trace is not None and stamp is not None:
+            self.trace.image(stamp, sent, not valid)
 
     def _pose(self, msg):
-        self.trace.pose(self._stamp(msg), time.monotonic_ns())
+        now = time.monotonic_ns()
+        stamp = self._stamp(msg)
+        if self.pose_log is not None:
+            matched = self.pose_log.pose(msg, now)
+            if matched and matched[0] == "preparation":
+                self.initial.accept(stamp, matched[1], now)
+                return
+            if (self.initial is not None and not self.initial.measuring and not matched
+                    and valid_pose(msg, self._type)):
+                self.initial.observe_unmatched(stamp)
+        if self.trace is not None and valid_pose(msg, self._type):
+            if self.initial is not None:
+                stamp = self.initial.main_stamp(stamp)
+            if stamp is not None:
+                self.trace.pose(stamp, now)
 
     def close(self):
         self._stop.set()

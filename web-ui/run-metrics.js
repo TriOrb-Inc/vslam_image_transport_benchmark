@@ -105,7 +105,7 @@ function renderTiming(status, cameraName) {
   $("timing-values").replaceChildren(...rows.map(([label, stats]) =>
     row(label, [count(stats?.count), decimal(stats?.mean), decimal(stats?.p50), decimal(stats?.p95), decimal(stats?.max)])));
   values("timing-highlights", [
-    ["初回姿勢まで", decimal(m.first_pose_ms, " ms")],
+    [status.initial_pose_metrics ? "本計測の初回姿勢まで" : "初回姿勢まで", decimal(m.first_pose_ms, " ms")],
     [`AoI ${timing.threshold_ms} ms超`, decimal(m.over_threshold_pct, " %")],
     ["姿勢未取得の集計回数", count(m.no_pose_samples)],
   ]);
@@ -138,7 +138,7 @@ function renderBandwidth(bandwidth, formatSize) {
   if (!bandwidth) return;
   values("bandwidth-packets", [
     ["上限", `${count(bandwidth.bandwidth_kbps)} kbps`],
-    ["実効帯域", decimal(bandwidth.payload_kbps, " kbps")],
+    ["H.264平均送出レート", decimal(bandwidth.payload_kbps, " kbps")],
     ["入力", count(bandwidth.received_frames)], ["送出", count(bandwidth.published_frames)],
     ["待機", count(bandwidth.queued_frames)], ["破棄", count(bandwidth.dropped_frames)],
   ]);
@@ -154,11 +154,11 @@ function renderBandwidth(bandwidth, formatSize) {
   $("bandwidth-loss").textContent = drops.join(" · ");
   const durations = [bandwidth.duration_mean_ms, bandwidth.duration_p95_ms, bandwidth.duration_max_ms];
   $("bandwidth-wait").textContent = bandwidth.published_frames > 0
-    ? `送信待ちを含む伝送時間（平均 / 直近最大2,048件のp95 / 最大） ${durations.map(value => decimal(value)).join(" / ")} ms`
-    : "送信後に伝送時間を表示します。";
+    ? `帯域制限ノード内の滞留時間（平均 / 直近最大2,048件のp95 / 最大） ${durations.map(value => decimal(value)).join(" / ")} ms。送出レートは映像データのみで計算します。実回線の通信時間やDDSのヘッダー・再送は計測対象外です。`
+    : "送出後に帯域制限ノード内の滞留時間を表示します。";
 }
 
-function renderFrames(frames, cameraName) {
+function renderFrames(frames, cameraName, external) {
   $("frame-counts").hidden = !frames?.length;
   if (!frames?.length) return;
   const rows = document.createDocumentFragment();
@@ -167,10 +167,17 @@ function renderFrames(frames, cameraName) {
     heading.firstChild.colSpan = 5;
     heading.className = "frame-group";
     rows.append(heading);
-    for (const stage of stream.stages) {
+    for (const [index, stage] of stream.stages.entries()) {
       const tr = row(stage.label, [stage.received, stage.published, stage.dropped, stage.missing].map(count));
       if (stage.dropped > 0) tr.cells[3].className = "loss";
       if (stage.missing > 0) tr.cells[4].className = "loss";
+      // An external decoder can stay alive across preparation and multiple trials.
+      const sent = stream.stages[index - 1]?.published;
+      if (external && stage.key === "receiver" && Number.isFinite(sent) && stage.received > sent) {
+        tr.cells[0].textContent += "（入力が前段の送出数を超過。集計区間を確認）";
+        tr.cells[1].className = "loss";
+        tr.cells[4].textContent = "—";
+      }
       rows.append(tr);
     }
   });
@@ -180,7 +187,10 @@ function renderFrames(frames, cameraName) {
 export function renderRunMetrics(status, cameraName, formatSize) {
   renderTiming(status, cameraName);
   renderBandwidth(status.transport?.bandwidth, formatSize);
-  renderFrames(status.frame_counts, cameraName);
+  const external = status.mode === "h264" && status.h264?.decoder === "external";
+  renderFrames(status.frame_counts, cameraName, external);
+  $("counter-help").textContent = "この試行の診断JSONを取り込むと、ホスト上の実験結果を更新します。"
+    + (external ? "外部デコーダーの件数は、準備画像と前の試行を除いた本計測分だけを同じファイルに含めてください。" : "");
   const slam = status.slam_counts || {};
   values("slam-count-values", [
     ["画像受信（枚）", count(slam.received_images)], ["同期（組）", count(slam.synced_bundles)],

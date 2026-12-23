@@ -21,6 +21,10 @@ export async function readRunReport(file) {
     throw invalid;
   }
   if (!rows(run.frame_counts ?? [], item => rows(item.stages, stage => typeof stage.label === "string"))
+      || !rows(run.evaluations ?? [], item => item.run_id === run.run_id && record(item.settings)
+        && record(item.summary) && typeof item.evaluation_id === "string")
+      || !rows(run.dds_history?.streams ?? [], item => typeof item.source === "string")
+      || !rows(run.dds_history?.preparation_streams ?? [], item => typeof item.source === "string")
       || !rows(run.transport?.streams ?? [], item => typeof item.source === "string")
       || !rows(run.timing_metrics?.series ?? [], point => Number.isFinite(point.t_ms))) {
     throw invalid;
@@ -30,4 +34,30 @@ export async function readRunReport(file) {
   delete run.timing_trace;
   delete run.logs;
   return run;
+}
+
+// Display saved evaluations without requiring the original GT to be opened again.
+export function renderSavedEvaluations(run) {
+  const rows = document.getElementById("saved-evaluation-rows");
+  rows.replaceChildren();
+  document.getElementById("run-evaluations").hidden = !run.evaluations?.length;
+  const alignment = { none: "なし", first: "先頭姿勢", se2: "SE(2)" };
+  const units = { frames: "フレーム", meters: "m", degrees: "°" };
+  const rmse = stat => Number.isFinite(stat?.rmse) ? stat.rmse.toFixed(4) : "—";
+  for (const item of run.evaluations || []) {
+    const { settings, summary } = item;
+    const interval = settings.rpeMode === "time" ? settings.rpeDeltaMs + " ms"
+      : settings.rpeDelta + " " + units[settings.rpeMode];
+    const row = rows.insertRow();
+    const gt = document.createElement("th");
+    gt.scope = "row";
+    gt.textContent = item.groundTruthName || "GT";
+    gt.title = item.summary_file || item.evaluation_id;
+    row.append(gt);
+    for (const value of [alignment[settings.alignment] || "—", settings.maxGapMs + " ms", interval,
+      rmse(summary.ate), rmse(summary.yaw), rmse(summary.rpe), rmse(summary.rpeYaw),
+      summary.matched + " / " + summary.total]) {
+      row.insertCell().textContent = value;
+    }
+  }
 }

@@ -1,7 +1,7 @@
 """Native rosbag2 playback and an independent, bounded ROS image preview.
 
 ROS imports are deliberately lazy: bag discovery and the Web UI also work on a
-machine without ROS. The player publishes the recorded messages unchanged.
+machine without ROS. Waiting for localization uses a controlled image publisher.
 """
 
 from __future__ import annotations
@@ -24,8 +24,12 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from .counts import frame_counts
-from .run_results import DEFAULT_RESULTS_DIR, display_path, load_latest, result_path, save_run
-from .settings import DelaySettings, H264Settings, TimingSettings
+from .dds import history_rates, shm_environment, validate_dds
+from .initial_pose import InitialPose
+from .pose_log import PoseLog
+from .pose_topics import resolve_pose_type
+from .run_results import DEFAULT_RESULTS_DIR, display_path, load_latest, prepare_run_directory, result_path, save_run
+from .settings import DdsSettings, DelaySettings, H264Settings, InitialPoseSettings, TimingSettings
 from .timing import TimingMonitor, TimingTrace
 
 
@@ -114,6 +118,7 @@ class _PreviewMonitor:
         info = {
             "frame_id": msg.header.frame_id,
             "stamp_sec": stamp.sec + stamp.nanosec / 1_000_000_000,
+            "stamp_ns": str(stamp.sec * 1_000_000_000 + stamp.nanosec),
             "last_received_at": time.time(),
         }
         if hasattr(msg, "encoding"):
@@ -190,17 +195,26 @@ class _PreviewMonitor:
 @dataclass
 class _Run:
     temporary: tempfile.TemporaryDirectory
+    dds_history: Any = None
+    player_env: dict[str, str] = field(default_factory=dict)
+    output_shm_kib: int | None = None
     process: subprocess.Popen | None = None
     monitor: _PreviewMonitor | None = None
     timing_monitor: TimingMonitor | None = None
     trace: TimingTrace | None = None
+    pose_log: PoseLog | None = None
+    initial: InitialPose | None = None
+    tail_ms: int = 0
     frame_records: list[dict] | None = None
     records_lock: threading.Lock = field(default_factory=threading.Lock)
     stop_requested: threading.Event = field(default_factory=threading.Event)
+    cancelled: threading.Event = field(default_factory=threading.Event)
     finished: threading.Event = field(default_factory=threading.Event)
     log_thread: threading.Thread | None = None
     watcher: threading.Thread | None = None
     transport: Any = None
+    preparation_transport: Any = None
+    transport_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     failure: str | None = None
     drain_timeout: float = 15.0
     started_monotonic: float = field(default_factory=time.monotonic)
@@ -239,6 +253,8 @@ class RosRuntime:
             "publish_clock": False,
             "error": None,
             "streams": [],
+            "preview_enabled": False,
+            "evaluations": [],
             "pid": None,
             "run_id": None,
             "result_file": None,
@@ -246,7 +262,12 @@ class RosRuntime:
             "mode": "raw",
             "delay": DelaySettings().dict(),
             "h264": H264Settings().dict(),
+            "dds": DdsSettings().dict(),
+            "dds_history": None,
             "timing": TimingSettings().dict(),
+            "initial_pose": InitialPoseSettings().dict(),
+            "initial_pose_metrics": None,
+            "pose_log": None,
             "timing_metrics": None,
             "slam_counts": None,
             "transport": {"streams": [], "receiver_commands": []},
@@ -282,6 +303,10 @@ class RosRuntime:
                     result["transport"] = run.transport.snapshot()
                 except Exception as exc:
                     result["transport"]["telemetry_error"] = str(exc)
+        if run is not None and run.initial is not None:
+            result["initial_pose_metrics"] = run.initial.snapshot()
+        if run is not None and run.pose_log is not None:
+            result["pose_log"] = run.pose_log.snapshot()
         if run is not None and run.trace is not None:
             if details:
                 result["timing_metrics"], result["timing_trace"] = run.trace.snapshot(details=True)
@@ -290,13 +315,19 @@ class RosRuntime:
         if details and run is not None and run.transport is not None:
             with run.records_lock:
                 result["frame_records"] = (run.frame_records if run.frame_records is not None
-                                           else run.transport.frame_records())
+                                           else self._frame_records(run))
+        if run is not None and run.dds_history is not None:
+            result["dds_history"] = run.dds_history.snapshot()
+        history_rates(result)
         result["frame_counts"] = frame_counts(result)
         return result
 
     def _save_result(self) -> None:
         """Called under _lock after final measurements or a diagnostic update."""
         path = result_path(self._results_dir, self._status["run_id"])
+        # Restored legacy reports keep their original location on diagnostic updates.
+        if self._session is None and self._status["result_file"] == display_path(self._results_dir / path.name):
+            path = self._results_dir / path.name
         self._status.update(result_file=display_path(path), result_save_error=None)
         try:
             save_run(path, self.status(details=True))
@@ -305,6 +336,12 @@ class RosRuntime:
             message = f"実験結果のJSONを自動保存できませんでした。{exc}"
             self._status.update(result_file=None, result_save_error=message)
             self._logs.append(message)
+
+    def remember_evaluations(self, run_id: str, evaluations: list[dict]) -> None:
+        # Keep /status, /run-export and subsequent counter imports in step with the report.
+        with self._lock:
+            if self._status["run_id"] == run_id:
+                self._status["evaluations"] = evaluations
 
     def attach_counters(self, run_id: str, counters: dict) -> dict:
         with self._operation_lock:
@@ -330,18 +367,31 @@ class RosRuntime:
             if self._session is not run:
                 return
             run.failure = message
+            run.cancelled.set()
         self._log(run, message)
         if run.process is not None:
             self._signal_group(run.process, signal.SIGINT)
 
-    def _make_transport(self, run: _Run, mappings, mode, delay, h264):
+    def _make_transport(self, run: _Run, mappings, mode, delay, h264, *, preparation=False):
         """ROS依存を必要なモードだけで読み込み、単一実行に所有させる。"""
         from .transport import TransportSession
         return TransportSession(
-            Path(run.temporary.name), mappings, mode, delay, h264,
+            Path(run.temporary.name) / ("preparation" if preparation else "main"),
+            mappings, mode, delay, h264,
             lambda message: self._log(run, message),
             lambda message: self._transport_error(run, message),
+            session_id=run.transport_id,
+            output_shm_kib=run.output_shm_kib,
         )
+
+    @staticmethod
+    def _frame_records(run):
+        records = run.transport.frame_records()
+        if run.initial and run.initial.offset_ns:
+            for row in records:
+                row["header_stamp_ns"] = row["stamp_ns"]
+                row["stamp_ns"] = str(int(row["stamp_ns"]) - run.initial.offset_ns)
+        return records
 
     def preview(self, topic: str) -> bytes | None:
         with self._lock:
@@ -356,10 +406,13 @@ class RosRuntime:
         self, run: _Run, topic: str, info: dict[str, Any], jpeg: bytes | None
     ) -> None:
         with self._lock:
-            if self._session is not run or run.finished.is_set():
+            if (self._session is not run or run.finished.is_set()
+                    or (run.initial and not run.initial.measuring)):
                 return
             for stream in self._status["streams"]:
                 if stream["target"] == topic:
+                    if run.initial and run.initial.main_stamp(int(info["stamp_ns"]), stream["source"]) is None:
+                        return  # The preview JPEG can finish after the preparation phase.
                     stream["received_frames"] += 1
                     stream.update(info)
                     if jpeg is not None:
@@ -393,11 +446,33 @@ class RosRuntime:
                 raise ValueError("配信モードが不正です。")
             delay = DelaySettings(**options.get("delay", {})).dict()
             h264 = H264Settings(**options.get("h264", {})).dict()
-            timing = TimingSettings(**options.get("timing", {})).resolve(mappings, mode)
+            dds = DdsSettings(**options.get("dds", {})).resolve(mode)
+            external = mode == "h264" and h264["decoder"] == "external"
+            validate_dds(dds, external=external)
+            initial = InitialPoseSettings(**options.get("initial_pose", {})).dict()
+            wait = initial["mode"] != "off"
+            timing = TimingSettings(**options.get("timing", {})).resolve(mappings, mode, wait)
+            receive = timing["enabled"] or timing["save_poses"] or wait
+            if receive and timing["message_type"] == "auto":
+                timing["requested_message_type"] = "auto"
+                timing["message_type"] = resolve_pose_type(timing["topic"])
             if mode != "raw" and any(mapping["type"] != IMAGE_TYPE for mapping in mappings):
                 raise ValueError("遅延・H.264モードにはraw Imageが必要です。")
 
+            run_id = uuid.uuid4().hex
+            try:
+                folder = prepare_run_directory(self._results_dir, run_id)
+            except OSError:
+                # Preserve the existing retry on final save for temporarily unavailable storage.
+                if (self._results_dir / run_id).exists() or (self._results_dir / run_id).is_symlink():
+                    raise
+                folder = None
             run = _Run(temporary=tempfile.TemporaryDirectory(prefix="image-benchmark-"))
+            run.output_shm_kib = dds["output_shm_kib"]
+            if wait:
+                run.initial = InitialPose(initial, timing["reference_source"], run.cancelled)
+            if timing["enabled"] or timing["save_poses"]:
+                run.tail_ms = timing["tail_ms"]
             if mode == "delay":
                 extra = max(delay["per_topic_delay_ms"].values(), default=0)
                 run.drain_timeout += (delay["delay_ms"] + extra + delay["jitter_ms"]) / 1000
@@ -410,8 +485,10 @@ class RosRuntime:
                 self._status.update(
                     state="starting", bag_id=bag_id, rate=rate,
                     publish_clock=publish_clock,
-                    run_id=uuid.uuid4().hex,
-                    mode=mode, delay=delay, h264=h264, timing=timing,
+                    run_id=run_id,
+                    mode=mode, delay=delay, h264=h264, dds=dds, timing=timing, initial_pose=initial,
+                    pose_qos={"reliability": "best_effort", "depth": 100, "durability": "volatile"}
+                             if receive else None,
                     camera_numbers=options.get("camera_numbers", {}),
                     source_frame_rates=options.get("source_frame_rates", {}),
                     frame_rate_fallback_sources=options.get("frame_rate_fallback_sources", []),
@@ -420,11 +497,13 @@ class RosRuntime:
                     ros_environment={name: os.environ.get(name, "") for name in (
                         "ROS_DISTRO", "ROS_DOMAIN_ID", "ROS_LOCALHOST_ONLY", "RMW_IMPLEMENTATION"
                     )},
+                    static_peers_configured=bool(os.environ.get("ROS_STATIC_PEERS", "").strip()),
+                    preview_enabled=not external,
                     streams=[
                         {
                             **mapping,
                             "expected_frames": options.get("expected_source_frames", {}).get(mapping["source"]),
-                            "received_frames": 0,
+                            "received_frames": None if external else 0,
                             "preview_available": False,
                             "preview_error": None,
                             "width": None,
@@ -438,80 +517,74 @@ class RosRuntime:
                     ],
                 )
             try:
+                work_dir = Path(run.temporary.name)
+                run.player_env = shm_environment(work_dir, dds["player_shm_kib"])
+                if dds["statistics"]:
+                    from .dds_history import DdsHistory
+                    run.dds_history = DdsHistory(mappings, work_dir, lambda msg: self._log(run, msg))
+                    run.dds_history.start()
                 player_mappings = mappings
+                codec_options = {**h264, "frame_rates": options.get("source_frame_rates", {})}
                 if mode != "raw":
-                    codec_options = {**h264, "frame_rates": options.get("source_frame_rates", {})}
-                    run.transport = self._make_transport(run, mappings, mode, delay, codec_options)
-                    run.transport.start()
+                    if wait:
+                        transport = run.preparation_transport = self._make_transport(
+                            run, mappings, mode, delay, codec_options, preparation=True)
+                    else:
+                        transport = run.transport = self._make_transport(run, mappings, mode, delay, codec_options)
+                    transport.start()
                     if run.failure:
                         raise RuntimeError(run.failure)
-                    player_mappings = run.transport.player_mappings
-                # JSON is also valid YAML and avoids another runtime dependency.
-                qos_path = Path(run.temporary.name) / "qos.json"
-                qos_path.write_text(
-                    json.dumps({
-                        mapping["source"]: {
-                            "history": "keep_last", "depth": 5,
-                            "reliability": "reliable", "durability": "volatile",
-                        }
-                        for mapping in mappings
-                    }),
-                    encoding="utf-8",
-                )
-                if mode != "h264" or h264["decoder"] == "local":
+                    player_mappings = transport.player_mappings
+                if not external:
                     run.monitor = _PreviewMonitor(
                         mappings,
                         lambda topic, info, jpeg: self._frame(run, topic, info, jpeg),
                         lambda message: self._log(run, message),
                     )
-                if timing["enabled"]:
+                if receive:
                     reference = next(m for m in player_mappings if m["source"] == timing["reference_source"])
-                    run.trace = TimingTrace(timing)
-                    run.timing_monitor = TimingMonitor(reference, timing, run.trace)
+                    if timing["enabled"]:
+                        run.trace = TimingTrace(timing)
+                    monitor_options = {}
+                    if wait or timing["save_poses"]:
+                        settings = {key: self._status[key] for key in (
+                            "bag_id", "rate", "publish_clock", "mode", "delay", "h264", "dds", "timing",
+                            "initial_pose", "pose_qos", "started_at")}
+                        settings["mappings"] = mappings
+                        run.pose_log = PoseLog(self._results_dir / run_id, run_id,
+                                               settings, timing["save_poses"], timing["reference_source"],
+                                               timing["message_type"], reserved=folder is not None)
+                        monitor_options = dict(initial=run.initial, pose_log=run.pose_log,
+                                               on_error=lambda msg: self._transport_error(run, msg))
+                    run.timing_monitor = TimingMonitor(reference, timing, run.trace, **monitor_options)
                     if not run.timing_monitor.wait_for_publisher():
                         self._log(run, f"姿勢トピック {timing['topic']} の接続を5秒以内に確認できませんでした。"
                                        "再生中も購読を続けます。")
-                command = [
-                    "ros2", "bag", "play", str(bag_path), "--storage", "sqlite3",
-                    "--rate", str(rate), "--delay", "2",
-                    "--disable-keyboard-controls", "--read-ahead-queue-size", "20",
-                    "--wait-for-all-acked", "2000",
-                    "--qos-profile-overrides-path", str(qos_path),
-                ]
-                if publish_clock:
-                    command.extend(["--clock", "40"])
-                command.extend(["--topics", *(mapping["source"] for mapping in mappings)])
-                command.extend([
-                    "--remap",
-                    *(f"{mapping['source']}:={mapping['target']}" for mapping in player_mappings),
-                ])
-                environment = os.environ.copy()
-                environment.update(
-                    PYTHONUNBUFFERED="1", ROS_LOG_DIR=str(Path(run.temporary.name) / "ros-logs")
-                )
-                run.process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    start_new_session=True,
-                    env=environment,
-                )
-                if run.failure:
-                    raise RuntimeError(run.failure)
+                if run.dds_history is not None:
+                    for observer in (run.monitor, run.timing_monitor):
+                        if observer is not None:
+                            run.dds_history.exclude_local(observer._node)
+                    if not wait:
+                        run.dds_history.start_main()
+                if wait:
+                    def replay():
+                        from .image_player import ImagePlayer
+                        from .isolated_player import IsolatedPlayer
+                        args = (bag_path, player_mappings, publish_clock, run.cancelled)
+                        strict = initial["mode"] == "repeat"
+                        source = (IsolatedPlayer(*args, strict_stamps=strict, environment=run.player_env)
+                                  if run.player_env else ImagePlayer(*args, strict_stamps=strict))
+                        with source as player:
+                            run.initial.play(player, run.pose_log, rate, lambda counts: self._begin_main(
+                                run, counts, mappings, mode, delay, codec_options))
+                else:
+                    replay = None
+                    self._start_native(run, bag_path, mappings, player_mappings, rate, publish_clock)
                 with self._lock:
-                    self._status.update(state="playing", pid=run.process.pid)
-                run.log_thread = threading.Thread(
-                    target=self._drain_logs, args=(run,), name="rosbag-output", daemon=True
-                )
+                    self._status.update(state="playing", pid=run.process.pid if run.process else None)
                 run.watcher = threading.Thread(
-                    target=self._watch, args=(run,), name="rosbag-lifecycle", daemon=True
+                    target=self._watch, args=(run, replay), name="rosbag-lifecycle", daemon=True
                 )
-                run.log_thread.start()
                 run.watcher.start()
             except Exception as exc:
                 try:
@@ -525,6 +598,89 @@ class RosRuntime:
                 raise RuntimeError(f"配信を開始できませんでした: {exc}") from exc
             return self.status()
 
+    def _start_native(self, run, bag_path, mappings, player_mappings, rate, publish_clock):
+        # JSON is also valid YAML and avoids another runtime dependency.
+        qos_path = Path(run.temporary.name) / "qos.json"
+        qos_path.write_text(
+            json.dumps({
+                mapping["source"]: {
+                    "history": "keep_last", "depth": 5,
+                    "reliability": "reliable", "durability": "volatile",
+                }
+                for mapping in mappings
+            }),
+            encoding="utf-8",
+        )
+        command = [
+            "ros2", "bag", "play", str(bag_path), "--storage", "sqlite3",
+            "--rate", str(rate), "--delay", "2",
+            "--disable-keyboard-controls", "--read-ahead-queue-size", "20",
+            "--wait-for-all-acked", "2000",
+            "--qos-profile-overrides-path", str(qos_path),
+        ]
+        if publish_clock:
+            command.extend(["--clock", "40"])
+        command.extend(["--topics", *(mapping["source"] for mapping in mappings)])
+        command.extend([
+            "--remap",
+            *(f"{mapping['source']}:={mapping['target']}" for mapping in player_mappings),
+        ])
+        environment = os.environ.copy()
+        environment.update(run.player_env)
+        environment.update(
+            PYTHONUNBUFFERED="1", ROS_LOG_DIR=str(Path(run.temporary.name) / "ros-logs")
+        )
+        run.process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            start_new_session=True,
+            env=environment,
+        )
+        if run.failure:
+            raise RuntimeError(run.failure)
+        run.log_thread = threading.Thread(
+            target=self._drain_logs, args=(run,), name="rosbag-output", daemon=True
+        )
+        run.log_thread.start()
+
+    def _close_preparation(self, run):
+        transport = run.preparation_transport
+        if transport is not None:
+            transport.close()
+            run.preparation_transport = None
+            with self._lock:
+                self._status["preparation_transport"] = transport.snapshot()
+
+    def _begin_main(self, run, counts, mappings, mode, delay, codec_options):
+        self._log(run, "初回姿勢を確認しました。準備画像の送出完了後に本計測を開始します。")
+        if run.preparation_transport is not None:
+            run.preparation_transport.drain(run.drain_timeout, run.cancelled)
+            self._close_preparation(run)
+            if run.cancelled.is_set():
+                return
+            # Fresh workers keep codec/GOP, queue and bandwidth stats independent.
+            # The same private image topics keep the publisher and observer connected.
+            run.transport = self._make_transport(run, mappings, mode, delay, codec_options)
+            run.transport.start()
+            if run.cancelled.wait(2):  # Match DDS peers before the first measured image.
+                return
+        with self._lock:
+            self._status["expected_source_frames"] = counts
+            for stream in self._status["streams"]:
+                stream["expected_frames"] = counts[stream["source"]]
+        if run.dds_history is not None:
+            # Raw playback keeps the same writer across both phases. Give
+            # asynchronous history notices a chance to arrive before switching.
+            if mode == "raw" and run.cancelled.wait(0.2):
+                return
+            run.dds_history.start_main()
+
     def _drain_logs(self, run: _Run) -> None:
         try:
             if run.process.stdout is not None:
@@ -534,12 +690,21 @@ class RosRuntime:
             pass
 
     def _cleanup(self, run: _Run) -> None:
+        if run.dds_history is not None:
+            try:
+                run.dds_history.close()
+            except Exception as exc:
+                self._log(run, f"DDS統計の終了処理に失敗しました。{exc}")
         if run.timing_monitor is not None:
             try:
                 run.timing_monitor.close()
             except Exception as exc:
-                run.trace.fail(f"時刻計測の終了処理に失敗しました: {exc}")
+                run.failure = run.failure or f"姿勢購読の終了処理に失敗しました: {exc}"
             run.timing_monitor = None
+        try:
+            self._close_preparation(run)
+        except Exception as exc:
+            run.failure = run.failure or f"準備用変換ノードの終了処理に失敗しました: {exc}"
         if run.transport is not None:
             try:
                 run.transport.close(abort=True)
@@ -557,7 +722,7 @@ class RosRuntime:
                 with run.records_lock:
                     try:
                         records = getattr(run.transport, "frame_records", None)
-                        run.frame_records = records() if records else []
+                        run.frame_records = self._frame_records(run) if records else []
                     except (OSError, ValueError) as exc:
                         run.frame_records = []
                         run.failure = run.failure or f"フレーム記録の読み出しに失敗しました: {exc}"
@@ -579,11 +744,14 @@ class RosRuntime:
         except OSError as exc:
             self._log(run, f"一時ファイル削除: {exc}")
 
-    def _watch(self, run: _Run) -> None:
+    def _watch(self, run: _Run, replay=None) -> None:
         return_code = None
         failure = None
         try:
-            while True:
+            if replay is not None:
+                replay()
+                return_code = 0
+            while return_code is None:
                 try:
                     return_code = run.process.wait(timeout=0.2)
                     break
@@ -596,14 +764,12 @@ class RosRuntime:
                         self._status.update(state="draining", pid=None)
                 self._log(run, "bag再生完了。変換・遅延キューの送出完了を待っています。")
                 run.transport.drain(run.drain_timeout, run.stop_requested)
-            if return_code == 0 and run.trace is not None and not run.stop_requested.is_set() and not run.failure:
-                tail = run.trace.settings["tail_ms"]
-                if tail:
-                    with self._lock:
-                        if self._session is run and not run.stop_requested.is_set():
-                            self._status.update(state="draining", pid=None)
-                    self._log(run, f"配信完了。姿勢の受信を{tail} ms待ちます。")
-                    run.stop_requested.wait(tail / 1000)
+            if return_code == 0 and run.tail_ms and not run.cancelled.is_set():
+                with self._lock:
+                    if self._session is run and not run.stop_requested.is_set():
+                        self._status.update(state="draining", pid=None)
+                self._log(run, f"配信完了。姿勢の受信を{run.tail_ms} ms待ちます。")
+                run.cancelled.wait(run.tail_ms / 1000)
         except Exception as exc:
             if not run.stop_requested.is_set():
                 failure = str(exc)
@@ -637,6 +803,17 @@ class RosRuntime:
                         state="error",
                         error=f"ros2 bag playが終了コード {return_code} で終了しました。ログを確認してください。",
                     )
+                if run.initial is not None:
+                    run.initial.finish(self._status["state"], self._status["error"])
+                if run.pose_log is not None:
+                    try:
+                        run.pose_log.close(self._status["state"], run.initial.snapshot() if run.initial else {})
+                        error = run.pose_log.snapshot()["error"]
+                    except Exception as exc:
+                        error = f"姿勢ログの保存に失敗しました。{exc}"
+                    if error:
+                        self._logs.append(error)
+                        self._status.update(state="error", error=self._status["error"] or error)
                 self._save_result()
             finally:
                 # Observing a terminal state must also mean start() can succeed.
@@ -666,6 +843,7 @@ class RosRuntime:
                 if run is None or run.finished.is_set():
                     return self.status()
                 run.stop_requested.set()
+                run.cancelled.set()
                 self._status["state"] = "stopping"
             self._terminate(run)
             # The watcher owns cleanup. Waiting prevents overlapping ROS contexts

@@ -94,6 +94,21 @@ def test_h264_quality_and_i_p_experiments_reach_runtime(
     assert config["h264"][setting] == value
     assert config["h264"]["gop_size"] == gop
     assert config["h264"]["decoder"] == "external"
+    assert config["h264"]["keyframe_mode"] == "aligned"
+
+
+def test_keyframe_mode_and_immediate_relay(experiment_service):
+    client, runtime, _ = experiment_service
+    response = client.post("/api/play", json=payload(
+        mode="h264", h264={"keyframe_mode": "staggered", "gop_size": 20},
+    ))
+    assert response.status_code == 200, response.text
+    assert runtime.calls[-1][5]["h264"]["keyframe_mode"] == "staggered"
+    response = client.post("/api/play", json=payload(
+        mode="delay", delay={"delay_ms": 0, "dispatch_mode": "immediate"},
+    ))
+    assert response.status_code == 200, response.text
+    assert runtime.calls[-1][5]["delay"]["dispatch_mode"] == "immediate"
 
 
 def test_delay_zero_and_per_camera_jitter_limits(experiment_service):
@@ -111,10 +126,17 @@ def test_delay_zero_and_per_camera_jitter_limits(experiment_service):
     assert config["jitter_ms"] == 25
     assert config["per_topic_delay_ms"] == {SOURCE: 25}
     assert config["seed"] == 7
+    assert config["dispatch_mode"] == "timer"
 
 
 @pytest.mark.parametrize("overrides", [
     {"mode": "unknown"},
+    {"mode": "h264", "h264": {"keyframe_mode": "random"}},
+    {"mode": "delay", "delay": {"dispatch_mode": "unknown"}},
+    {"mode": "delay", "delay": {"dispatch_mode": "immediate", "delay_ms": 1}},
+    {"mode": "delay", "delay": {"dispatch_mode": "immediate", "delay_ms": 0, "jitter_ms": 1}},
+    {"mode": "delay", "delay": {"dispatch_mode": "immediate", "delay_ms": 0,
+                               "per_topic_delay_ms": {SOURCE: 5}}},
     {"mode": "h264", "h264": {"quality_mode": "automatic"}},
     {"mode": "h264", "h264": {"crf": -1}},
     {"mode": "h264", "h264": {"crf": 52}},
@@ -222,3 +244,25 @@ def test_run_export_keeps_effective_conditions_and_final_state(experiment_servic
     assert result["run"]["h264"]["gop_size"] == 1
     assert result["run"]["h264"]["preset"] == "veryfast"
     assert result["measurement_notes"]
+
+
+def test_dds_per_mode_receiver_and_export(experiment_service):
+    client, runtime, _ = experiment_service
+    dds = dict(player_shm_kib=2048, output_shm_kib=16384, statistics=True)
+    request = payload(mode="h264", dds=dds, h264={"decoder": "external"})
+    command = client.post("/api/receiver-config", json=request).json()["receiver_commands"][0]
+    assert command.endswith("--shm-kib 16384")
+    assert client.post("/api/play", json=request).status_code == 200
+    assert runtime.calls[-1][5]["dds"] == dds
+    assert client.get("/api/run-export").json()["run"]["dds"] == dds
+    assert client.post("/api/play", json=payload(dds=dds)).status_code == 400
+
+
+@pytest.mark.parametrize("bad", [
+    {"output_shm_kib": -1}, {"player_shm_kib": 131073}, {"player_shm_kib": True},
+    {"output_shm_kib": 512.2}, {"statistics": "false"}, {"profile": "/foo.xml"},
+])
+def test_invalid_dds_settings_rejected(experiment_service, bad):
+    client, runtime, _ = experiment_service
+    res = client.post("/api/play", json=payload(mode="delay", dds=bad))
+    assert res.status_code == 422 and not runtime.calls

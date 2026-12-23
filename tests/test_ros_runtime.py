@@ -45,7 +45,7 @@ def runtime(monkeypatch, tmp_path):
 
 
 def saved_run(tmp_path, status):
-    path = tmp_path / "runs" / f"benchmark-{status['run_id']}.json"
+    path = tmp_path / "runs" / status["run_id"] / f"benchmark-{status['run_id']}.json"
     assert Path(__file__).resolve().parents[1] / status["result_file"] == path
     assert not status["result_save_error"]
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -353,7 +353,7 @@ def test_autosave_includes_final_traces_and_updates_same_file_on_import(runtime,
     assert timed_run["slam_counts"] is None
     updated = runtime.attach_counters(timed_run["run_id"], {"received_images": 1})
     assert saved_run(tmp_path, updated) == {**timed_run, "slam_counts": {"received_images": 1}}
-    assert len(list((tmp_path / "runs").glob("*.json"))) == 1
+    assert len(list((tmp_path / "runs").rglob("benchmark-*.json"))) == 1
 
 
 def test_restart_restores_latest_result_without_previews_and_keeps_export_details(runtime, timed_run, tmp_path):
@@ -379,12 +379,12 @@ def test_restart_restores_latest_result_without_previews_and_keeps_export_detail
 
 def test_incomplete_report_cannot_replace_last_saved_result(timed_run, tmp_path):
     directory = tmp_path / "runs"
-    path = directory / f"benchmark-{timed_run['run_id']}.json"
+    path = directory / timed_run["run_id"] / f"benchmark-{timed_run['run_id']}.json"
     original = path.read_bytes()
     # A write failure while updating diagnostics must leave the old JSON intact.
     with pytest.raises(ValueError):
         save_run(path, {**timed_run, "elapsed_sec": float("nan")})
-    assert path.read_bytes() == original and list(directory.iterdir()) == [path]
+    assert path.read_bytes() == original and list(path.parent.iterdir()) == [path]
     (directory / "benchmark-invalid.json").write_text('{"run":')
     restored = ros_runtime.RosRuntime(results_dir=directory)
     assert restored.status()["run_id"] == timed_run["run_id"]
@@ -396,7 +396,7 @@ def test_stop_cancels_drain_and_allows_next_run(runtime, monkeypatch, tmp_path):
     runtime.start(Path("/assets/bag.db3"), "bag.db3", MAPPINGS, experiment={"mode": "delay"})
     assert instances[0].draining.wait(2)
     assert runtime.status()["state"] == "draining"
-    assert not list((tmp_path / "runs").glob("*.json"))
+    assert not list((tmp_path / "runs").rglob("benchmark-*.json"))
     stopped = runtime.stop()
     assert stopped["state"] == "stopped"
     assert instances[0].closed
@@ -427,6 +427,9 @@ def test_external_decoder_does_not_create_misleading_local_preview(runtime, monk
     )
     wait_until(lambda: runtime.status()["state"] == "finished")
     assert FakeMonitor.instances == []
+    status = runtime.status()
+    assert status["preview_enabled"] is False
+    assert all(item["received_frames"] is None for item in status["streams"])
 
 
 def test_transport_cleanup_failure_still_closes_preview_and_temp_directory(runtime, monkeypatch):

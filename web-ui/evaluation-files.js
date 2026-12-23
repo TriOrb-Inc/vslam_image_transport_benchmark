@@ -19,7 +19,7 @@ async function getFileResponse(path, signal) {
   return response;
 }
 
-function fileOption(file, multiple) {
+function fileOption(file, multiple, linked) {
   const label = document.createElement("label");
   label.className = "host-file";
   const input = document.createElement("input");
@@ -32,6 +32,7 @@ function fileOption(file, multiple) {
   const size = file.size_bytes < 1024 ** 2
     ? Math.ceil(file.size_bytes / 1024) + " KB" : (file.size_bytes / 1024 ** 2).toFixed(1) + " MB";
   details.textContent = "更新 " + dateFormat.format(new Date(file.modified_at)) + " · " + size;
+  if (linked) details.append(" · 評価を自動保存");
   name.append(details);
   label.append(input, name);
   return label;
@@ -41,6 +42,7 @@ function openHostPicker(kind, multiple, select) {
   const path = "/api/evaluation-files/" + kind;
   const message = $("host-status");
   let controller;
+  let runIds;
   const checked = () => [...list.querySelectorAll("input:checked")];
   function showSelection() {
     const count = checked().length;
@@ -65,8 +67,12 @@ function openHostPicker(kind, multiple, select) {
       const response = await getFileResponse(path, signal);
       const { directory, files } = await response.json();
       if (signal.aborted) return;
+      // 実験との対応はサーバーが確認した推定軌跡だけ。ファイル名からは推測しない。
+      if (kind === "estimate") {
+        runIds = new Map(files.filter(file => file.run_id).map(file => [file.name, file.run_id]));
+      }
       $("host-directory").textContent = directory + "/";
-      list.replaceChildren(...files.map(file => fileOption(file, multiple)));
+      list.replaceChildren(...files.map(file => fileOption(file, multiple, runIds?.has(file.name))));
       list.scrollTop = 0;
       if (files.length) showSelection();
       else message.textContent = "読み込めるファイルがありません。";
@@ -95,7 +101,7 @@ function openHostPicker(kind, multiple, select) {
       }
       if (dialog.open && !signal.aborted) {
         dialog.close();
-        select(files, "host");
+        select(files, "host", runIds);
       }
     } catch (error) {
       if (!signal.aborted) showError(error);
@@ -119,14 +125,14 @@ export function setupFilePicker(kind, onFiles) {
     error.textContent = "";
     error.hidden = true;
   }
-  async function select(files, source) {
+  async function select(files, source, runIds) {
     if (!files.length) return;
     resetError();
     try {
       if (!input.multiple && files.length > 1) {
         throw new Error($(kind + "-title").textContent + "は1ファイルだけ選択してください。");
       }
-      await onFiles(files, source);
+      await onFiles(files, source, runIds);
     } catch (e) {
       error.textContent = e.message;
       error.hidden = false;

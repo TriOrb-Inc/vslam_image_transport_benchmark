@@ -87,6 +87,11 @@ def frame_counts(run: dict) -> list[dict]:
                 if key == "receiver" and run["h264"]["decoder"] == "external":
                     remote = (run.get("slam_counts") or {}).get("external_receivers", {})
                     counters = remote.get(stream["target"], {})
+                    # A persistent decoder's cumulative count may include preparation
+                    # or another trial. Excess input cannot demonstrate zero loss.
+                    received = counters.get("received_frames")
+                    if previous is not None and received is not None and received > previous:
+                        previous = None
                 sent = counters.get("published_frames")
                 add(key, label, counters.get("received_frames"), sent, counters.get("dropped_frames"), previous)
                 previous = sent

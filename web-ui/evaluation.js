@@ -1,5 +1,5 @@
-import { setupFilePicker, updateClearButton } from "./evaluation-files.js";
-import { evaluate, parseTum } from "./trajectory.js";
+import { setupFilePicker, updateClearButton } from "./evaluation-files.js?v=2";
+import { evaluate, parseTum } from "./trajectory.js?v=2";
 import { updatePlots } from "./trajectory-plots.js?v=2";
 import { plotColors } from "./plot-utils.js?v=2";
 
@@ -82,7 +82,7 @@ function fileItem(entry) {
 }
 
 // 読み込み中にファイルを入れ替えても、その時点で選択中の項目だけを表示する。
-async function selectFiles(files, kind, source) {
+async function selectFiles(files, kind, source, runIds) {
   const isGT = kind === "gt";
   const isMap = kind === "keyframe";
   if (!files.length) return;
@@ -91,7 +91,8 @@ async function selectFiles(files, kind, source) {
     const id = isGT || isMap ? 0 : ++nextId;
     const color = isGT ? plotColors.text : isMap ? plotColors.keyframe : palette.find(c => !estimates.some(e => e.color === c))
       || `hsl(${id * 137.5 % 360} 80% 70%)`;
-    const entry = { id, name: file.name, color, source };
+    const runId = source === "host" && kind === "estimate" ? runIds?.get(file.name) : null;
+    const entry = { id, name: file.name, color, source, runId };
     if (isGT) groundTruth = entry;
     else if (isMap) keyframes = entry;
     else estimates.push(entry);
@@ -114,7 +115,7 @@ async function selectFiles(files, kind, source) {
 }
 
 for (const kind of ["gt", "estimate", "keyframe"]) {
-  setupFilePicker(kind, (files, source) => selectFiles(files, kind, source));
+  setupFilePicker(kind, (files, source, runIds) => selectFiles(files, kind, source, runIds));
 }
 $("clear-files").onclick = () => {
   estimates.forEach(resetEstimate);
@@ -142,11 +143,20 @@ function displayName(entry) {
   return duplicate ? entry.name + " (#" + entry.id + ")" : entry.name;
 }
 
-function scoreRow({ name, color, summary }) {
+function scoreRow({ name, color, summary, saved, save_error }) {
   const row = element("tr");
   const label = element("th", name);
   label.scope = "row";
   label.prepend(key(color));
+  if (saved) {
+    const files = element("details", null, "score-storage");
+    files.append(element("summary", "実験に自動保存済み"),
+      element("code", saved.summary_file), element("code", saved.points_file));
+    label.append(files);
+  } else {
+    label.append(save_error ? element("small", "保存に失敗", "score-storage save-error")
+      : element("small", "手動保存のみ", "score-storage"));
+  }
   row.append(label);
   for (const stats of [summary.ate, summary.yaw, summary.rpe, summary.rpeYaw]) {
     const cell = element("td", stats ? stats.rmse.toFixed(4) : "—");
@@ -186,8 +196,16 @@ async function evaluateEstimate(entry) {
   entry.request = new AbortController();
   const { signal } = entry.request;
   try {
-    const result = await evaluate(groundTruth.text, entry.text, settings, signal);
-    if (!signal.aborted) entry.result = result;
+    const link = entry.runId ? { run_id: entry.runId, groundTruthName: groundTruth.name } : null;
+    const result = await evaluate(groundTruth.text, entry.text, settings, signal, link);
+    if (signal.aborted) return;
+    entry.result = result;
+    if (entry.runId && result.saved?.run_id === entry.runId) {
+      document.dispatchEvent(new CustomEvent("evaluation-saved", { detail: result.saved }));
+    } else {
+      result.saved = null;
+      if (entry.runId) result.save_error ||= "実験への保存を確認できませんでした。";
+    }
   } catch (error) {
     if (!signal.aborted) {
       entry.evaluationError = error instanceof TypeError
@@ -230,6 +248,9 @@ function refresh(delay = 0) {
     if (!entry.result) continue;
     const name = displayName(entry);
     warnings.push(...entry.result.summary.warnings.map(message => name + "　" + message));
+    if (entry.result.save_error) {
+      warnings.push(name + "　" + entry.result.save_error + "　集計JSONと時系列CSVは手動で保存できます。");
+    }
     results.push({ id: entry.id, name, color: entry.color, ...entry.result });
   }
   notice("evaluation-errors", errors);
@@ -279,22 +300,23 @@ function download(name, type, data) {
 $("export-scores").onclick = () => {
   const report = {
     engine: results[0].engine,
+    plane: "xy_yaw",
     groundTruth: groundTruth.name,
     settings: settings.rpeMode === "time" ? { ...settings, rpeToleranceMs: 50 } : settings,
     units: { ate: "m", yaw: "deg", rpe: "m", rpeYaw: "deg" },
-    results: results.map(({ id, name, summary }) => ({ id, name, ...summary })),
+    results: results.map(({ id, name, summary, saved }) => ({ id, run_id: saved?.run_id ?? null, name, ...summary })),
   };
   download("trajectory-summary.json", "application/json", JSON.stringify(report, null, 2));
 };
 
 $("export-points").onclick = () => {
   const deg = 180 / Math.PI;
-  const rows = ["run_id,run_label,timestamp_s,gt_x_m,gt_y_m,gt_yaw_deg,aligned_x_m,aligned_y_m,aligned_yaw_deg,error_m,yaw_error_deg,rpe_m,rpe_yaw_deg"];
-  for (const { id, name, points } of results) {
+  const rows = ["run_id,run_label,timestamp_s,gt_x_m,gt_y_m,gt_yaw_deg,aligned_x_m,aligned_y_m,aligned_yaw_deg,error_m,yaw_error_deg,rpe_m,rpe_yaw_deg,id"];
+  for (const { id, name, points, saved } of results) {
     const label = `"${id} - ${name.replaceAll('"', '""')}"`;
     for (const p of points) {
-      rows.push([id, label, timestamp(p.t), p.gtX, p.gtY, p.gtYaw * deg, p.x, p.y, p.yaw * deg, p.error,
-        p.yawError * deg, p.rpe, p.rpeYaw == null ? null : p.rpeYaw * deg].join(","));
+      rows.push([saved?.run_id, label, timestamp(p.t), p.gtX, p.gtY, p.gtYaw * deg, p.x, p.y, p.yaw * deg, p.error,
+        p.yawError * deg, p.rpe, p.rpeYaw == null ? null : p.rpeYaw * deg, id].join(","));
     }
   }
   download("trajectory-points.csv", "text/csv", rows.join("\n") + "\n");

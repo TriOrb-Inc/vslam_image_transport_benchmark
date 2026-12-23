@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from benchmark.transport import TransportSession
 
 
@@ -20,6 +22,45 @@ def test_unlimited_keeps_direct_route(tmp_path):
         assert worker.role == "sender"
         assert worker.config["output_topic"] == f"/output/cam{worker.index}/ffmpeg"
         assert "expected_receiver" not in worker.config
+        assert worker.config["h264"]["keyframe_offset"] == 0
+
+
+def test_staggered_gop_offsets_use_request_order(tmp_path):
+    for gop, expected in [(20, [0, 5, 10, 15]), (20, [0, 6, 13]), (2, [0, 0, 1, 1]),
+                          (1, [0, 0]), (20, [0])]:
+        for limit, decoder in [(1000, "local"), (0, "external")]:
+            session = make_session(tmp_path, count=len(expected), gop_size=gop,
+                                   keyframe_mode="staggered", decoder=decoder, bandwidth_kbps=limit)
+            configs = [w.config["h264"] for w in session._workers if w.role == "sender"]
+            assert [c["keyframe_offset"] for c in configs] == expected
+            assert [s["keyframe_offset"] for s in session.snapshot()["streams"]] == expected
+            assert all(c["gop_size"] == gop for c in configs)
+
+
+def test_immediate_relay_keeps_the_delay_path(tmp_path):
+    session = make_session(tmp_path, mode="delay", dispatch_mode="immediate", delay_ms=0, jitter_ms=0)
+    assert len(session._workers) == 4
+    for worker in session._workers:
+        assert worker.config["dispatch_mode"] == "immediate"
+        assert worker.config["input_topic"] == session.player_mappings[worker.index]["target"]
+        assert worker.config["output_topic"] == session.mappings[worker.index]["target"]
+
+
+@pytest.mark.parametrize("options, key", [
+    (dict(keyframe_mode="staggered", gop_size=20), "keyframe_offset"),
+    (dict(mode="delay", dispatch_mode="immediate", delay_ms=0, jitter_ms=0), "dispatch_mode"),
+])
+def test_sender_must_confirm_nondefault_configuration(tmp_path, options, key):
+    session = make_session(tmp_path, **options)
+    with pytest.raises(RuntimeError, match=key):
+        session._check_sender_settings()
+    senders = [w for w in session._workers if w.role == "sender"]
+    for worker in senders:
+        worker.cached[key] = worker.config.get("h264", worker.config)[key]
+    session._check_sender_settings()
+    senders[-1].cached[key] = 0
+    with pytest.raises(RuntimeError, match=key):
+        session._check_sender_settings()
 
 
 def test_single_limiter_connects_all_cameras_and_reports_counts(tmp_path):

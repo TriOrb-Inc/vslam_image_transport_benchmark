@@ -35,7 +35,7 @@
 .evaluation-output { min-width: 0; }
 .evaluation-output .notice { white-space: pre-line; margin-bottom: 0; }
 #evaluation-progress { color: var(--accent); background: var(--accent-soft); }
-.evaluation-inputs .select-wrap + .field-label { margin-top: 1rem; }
+.evaluation-inputs :is(.select-wrap, .help-text) + .field-label { margin-top: 1rem; }
 .evaluation-layout .panel-heading { flex-wrap: wrap; }
 .evaluation-layout .advanced-settings code { display: block; font-size: var(--size-caption); margin-top: .5rem; }
 /* 入力元はファイル種別ごとに選べる */
@@ -113,8 +113,12 @@
 .score-table td, .score-table th { padding: .65rem .6rem; border-bottom: 1px solid var(--border); }
 .score-table thead th { font: 500 var(--size-caption)/1.6 var(--sans); color: var(--label); white-space: nowrap; background: var(--inset); }
 .score-table th:first-child { text-align: left; }
-.score-table tbody th { font-weight: 500; min-width: 8rem; max-width: 18rem; overflow-wrap: anywhere; }
+.score-table tbody th { font-weight: 500; min-width: 8rem; max-width: 18rem; word-break: break-all; }
 .score-table .series-key { margin-right: .5rem; }
+.score-storage { display: block; color: var(--muted); font: var(--size-caption)/1.65 var(--sans); word-break: normal; }
+.score-storage.save-error { color: var(--warning); }
+.score-storage summary { color: var(--accent); }
+.score-storage code { display: block; margin-top: .4rem; overflow-wrap: anywhere; }
 .score-table td { white-space: nowrap; }
 .score-table td:first-of-type { color: var(--accent); }
 .plot-empty { min-height: 340px; display: grid; justify-items: center; align-content: center; gap: .8rem; text-align: center; }

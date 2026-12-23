@@ -17,6 +17,8 @@ import time
 from typing import Any, Callable
 import uuid
 
+from .dds import shm_environment
+
 
 MAX_BACKLOG_MS = 30_000
 MAX_FRAME_RECORDS = 100_000  # Per camera, in publish order.
@@ -44,17 +46,19 @@ def availability() -> tuple[bool, str | None]:
         return False, f"遅延・H.264用ROSコンポーネントが利用できません: {exc}"
 
 
-def receiver_configuration(mappings: list[dict[str, str]], h264: dict | None = None) -> dict:
+def receiver_configuration(mappings: list[dict[str, str]], h264: dict | None = None,
+                           *, output_shm_kib: int | None = None) -> dict:
     """Return stable topics and commands that can be used before playback starts."""
     streams = [
         {"source": item["source"], "target": item["target"], "packet_topic": item["target"] + "/ffmpeg"}
         for item in mappings
     ]
+    shm = ["--shm-kib", str(output_shm_kib)] if output_shm_kib else []
     return {
         "streams": streams,
         "receiver_commands": [shlex.join([
             "python3", "-m", "benchmark.receiver", "--input", stream["packet_topic"],
-            "--output", stream["target"],
+            "--output", stream["target"], *shm,
         ]) for stream in streams],
         "decoder": (h264 or {}).get("decoder", "local"),
     }
@@ -76,7 +80,8 @@ class TransportSession:
 
     def __init__(self, work_dir: Path, mappings: list[dict[str, str]], mode: str,
                  delay: dict, h264: dict, on_log: Callable[[str], None],
-                 on_error: Callable[[str], None]):
+                 on_error: Callable[[str], None], *, session_id: str | None = None,
+                 output_shm_kib: int | None = None):
         self.work_dir = Path(work_dir)
         self.mappings = [dict(item) for item in mappings]
         self.mode = mode
@@ -89,12 +94,13 @@ class TransportSession:
         self._watcher: threading.Thread | None = None
         self._failure: str | None = None
         self._lock = threading.RLock()
-        self._id = uuid.uuid4().hex[:12]
+        self._id = session_id or uuid.uuid4().hex[:12]
         self.player_mappings = [
             {**item, "target": f"/benchmark/run_{self._id}/camera_{index}/image"}
             for index, item in enumerate(mappings)
         ]
-        self._receiver = receiver_configuration(mappings, h264)
+        self._output_shm_kib = output_shm_kib
+        self._receiver = receiver_configuration(mappings, h264, output_shm_kib=output_shm_kib)
         # A single sender-side worker serializes all H.264 payloads onto the
         # existing public topics. With no cap the original direct path is used.
         self._limited = mode == "h264" and h264.get("bandwidth_kbps", 0) > 0
@@ -104,6 +110,7 @@ class TransportSession:
                 jitter_mode = delay.get("jitter_mode", "independent")
                 settings = {
                     "delay_ms": delay["delay_ms"] + delay.get("per_topic_delay_ms", {}).get(item["source"], 0),
+                    "dispatch_mode": delay.get("dispatch_mode", "timer"),
                     "jitter_ms": delay["jitter_ms"], "jitter_mode": jitter_mode,
                     "seed": delay["seed"] if jitter_mode == "common" else (delay["seed"] + index) % 4294967296,
                     "queue_size": delay["queue_size"],
@@ -114,7 +121,12 @@ class TransportSession:
                 packet_topic = item["target"] + "/ffmpeg"
                 if h264.get("decoder", "local") == "local":
                     self._add_worker(index, "receiver", "decoder", packet_topic, item["target"], {})
-                codec_settings = {**h264, "frame_rate": h264.get("frame_rates", {}).get(item["source"], 20.0)}
+                # Phase is in encoded frames, not a delay or a shift of header.stamp.
+                offset = (index * h264["gop_size"] // len(mappings)
+                          if h264.get("keyframe_mode") == "staggered" else 0)
+                self._receiver["streams"][index]["keyframe_offset"] = offset
+                codec_settings = {**h264, "keyframe_offset": offset,
+                                  "frame_rate": h264.get("frame_rates", {}).get(item["source"], 20.0)}
                 settings = {"h264": codec_settings}
                 if self._limited:
                     internal = self.player_mappings[index]["target"] + "/encoded"
@@ -152,11 +164,14 @@ class TransportSession:
         try:
             for worker in self._workers:
                 Path(worker.config["config_path"]).write_text(json.dumps(worker.config), encoding="utf-8")
+                env = {**os.environ, "ROS_LOG_DIR": str(self.work_dir / "transport-logs")}
+                if worker.config["mode"] in ("delay", "decoder"):
+                    env.update(shm_environment(self.work_dir, self._output_shm_kib))
                 worker.process = subprocess.Popen(
                     [executable, worker.config["config_path"]], stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                     encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
-                    env={**os.environ, "ROS_LOG_DIR": str(self.work_dir / "transport-logs")},
+                    env=env,
                 )
                 worker.log_thread = threading.Thread(target=self._read_log, args=(worker,), daemon=True)
                 worker.log_thread.start()
@@ -170,6 +185,7 @@ class TransportSession:
                 if time.monotonic() >= deadline:
                     raise RuntimeError("ROS transportの起動が25秒以内に完了しませんでした。")
                 self._stop.wait(0.05)
+            self._check_sender_settings()
             if self.mode == "h264":
                 connection_deadline = min(deadline, time.monotonic() + 10)
                 senders = [worker for worker in self._workers if worker.role in ("sender", "bandwidth")]
@@ -185,6 +201,27 @@ class TransportSession:
         except Exception:
             self.close()
             raise
+
+    def _check_sender_settings(self) -> None:
+        # Each worker writes its first stats snapshot before creating the ready file.
+        # A stale native executable silently ignores unfamiliar configuration keys.
+        if self.mode == "h264" and self.h264.get("keyframe_mode") == "staggered":
+            key = "keyframe_offset"
+        elif self.mode == "delay" and self.delay.get("dispatch_mode") == "immediate":
+            key = "dispatch_mode"
+        else:
+            return
+        for worker in self._workers:
+            if worker.role != "sender":
+                continue
+            settings = worker.config["h264"] if self.mode == "h264" else worker.config
+            actual = self._read_stats(worker).get(key)
+            if actual != settings[key]:
+                raise RuntimeError(
+                    f"カメラ{worker.index + 1}の送信設定を確認できませんでした。"
+                    f"{key} の指定値は {settings[key]}、実測値は {actual} です。"
+                    "benchmark_transport を再ビルドしてください。"
+                )
 
     def _read_log(self, worker: _Worker) -> None:
         try:

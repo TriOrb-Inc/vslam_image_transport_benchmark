@@ -12,12 +12,14 @@ import tempfile
 import uuid
 
 from .transport import worker_executable
+from .dds import shm_environment
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", required=True, help="FFMPEGPacket topic, e.g. /camera/image/ffmpeg")
     parser.add_argument("--output", required=True, help="Decoded sensor_msgs/Image topic")
+    parser.add_argument("--shm-kib", type=int, help="Fast DDS SHM segment per decoder in KiB (512–131072)")
     parser.add_argument("--stats-output", type=Path, help="Keep receiver counters as an atomically updated JSON file")
     args = parser.parse_args()
     topic = re.compile(r"/[A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*\Z")
@@ -36,7 +38,12 @@ def main() -> int:
         }
         path = root / "config.json"
         path.write_text(json.dumps(config), encoding="utf-8")
-        process = subprocess.Popen([executable, str(path)], start_new_session=True)
+        try:
+            overrides = shm_environment(root, args.shm_kib)
+        except ValueError as exc:
+            parser.error(str(exc))
+        process = subprocess.Popen([executable, str(path)], start_new_session=True,
+                                   env={**os.environ, **overrides})
         def stop(signum, _frame):
             try:
                 os.killpg(process.pid, signum)
